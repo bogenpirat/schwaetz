@@ -7,7 +7,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use schwaetz_core::buffer::{Line, LineExtra, LineFlags, LineKind};
-use schwaetz_core::services::HistoryStore;
+use schwaetz_core::services::{HistoryStore, SearchQuery};
 use schwaetz_core::time;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -237,6 +237,52 @@ impl HistoryStore for Store {
         });
         r.unwrap_or_else(|e| {
             tracing::warn!("history search failed: {e}");
+            Vec::new()
+        })
+    }
+
+    fn find(&mut self, q: &SearchQuery) -> Vec<(String, String, Line)> {
+        let terms: Vec<String> = q.text.split_whitespace().map(|t| format!("\"{}\"", t.replace('"', "\"\""))).collect();
+        let filters = "(?2 IS NULL OR b.network = ?2) AND (?3 IS NULL OR b.name = ?3)
+             AND (?4 IS NULL OR m.nick = ?4 COLLATE NOCASE OR m.display = ?4 COLLATE NOCASE)
+             AND (?5 IS NULL OR m.time > ?5) AND (?6 IS NULL OR m.time < ?6)";
+        let (sql, fts) = if terms.is_empty() {
+            let sql = format!(
+                "SELECT {SELECT_COLS}, b.network, b.name FROM messages m JOIN buffers b ON b.id = m.buffer
+                 WHERE m.kind <= 2 AND ?1 IS NULL AND {filters} ORDER BY m.time DESC, m.id DESC LIMIT ?7"
+            );
+            (sql, None)
+        } else {
+            let sql = format!(
+                "SELECT {SELECT_COLS}, b.network, b.name FROM messages_fts f
+                 JOIN messages m ON m.id = f.rowid JOIN buffers b ON b.id = m.buffer
+                 WHERE messages_fts MATCH ?1 AND {filters} ORDER BY m.time DESC, m.id DESC LIMIT ?7"
+            );
+            (sql, Some(format!("{}*", terms.join(" "))))
+        };
+        let r = self.reader.prepare_cached(&sql).and_then(|mut st| {
+            st.query_map(params![fts, q.network, q.buffer, q.nick, q.after, q.before, q.limit as i64], |r| {
+                Ok((r.get::<_, String>(10)?, r.get::<_, String>(11)?, Store::row_to_line(r)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()
+        });
+        r.unwrap_or_else(|e| {
+            tracing::warn!("history search failed: {e}");
+            Vec::new()
+        })
+    }
+
+    fn load_after(&mut self, network: &str, buffer: &str, after: i64, limit: usize) -> Vec<Line> {
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM messages m JOIN buffers b ON b.id = m.buffer
+             WHERE b.network = ?1 AND b.name = ?2 AND m.time > ?3 ORDER BY m.time ASC, m.id ASC LIMIT ?4"
+        );
+        let r = self.reader.prepare_cached(&sql).and_then(|mut st| {
+            st.query_map(params![network, buffer, after, limit as i64], Store::row_to_line)?
+                .collect::<Result<Vec<_>, _>>()
+        });
+        r.unwrap_or_else(|e| {
+            tracing::warn!("history load failed: {e}");
             Vec::new()
         })
     }

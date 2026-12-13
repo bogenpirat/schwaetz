@@ -1,5 +1,5 @@
 use schwaetz_core::buffer::{Line, LineExtra, LineFlags, LineKind};
-use schwaetz_core::services::HistoryStore;
+use schwaetz_core::services::{HistoryStore, SearchQuery};
 use schwaetz_store::Store;
 
 fn line(time: i64, nick: &str, text: &str, msgid: Option<&str>) -> Line {
@@ -85,4 +85,35 @@ fn reopen_keeps_data() {
     }
     let mut s = Store::open(&dir.join("h.sqlite"), None).unwrap();
     assert_eq!(s.load_before("n", "#c", i64::MAX, 10).len(), 1);
+}
+
+#[test]
+fn find_filters_by_nick_and_time_and_load_after_pages_forward() {
+    let dir = tmp("find");
+    let mut s = Store::open(&dir.join("h.sqlite"), None).unwrap();
+    for i in 0..10 {
+        let nick = if i % 2 == 0 { "alice" } else { "Bob" };
+        s.log("Libera", "#rust", &line(1000 + i * 100, nick, &format!("talk {i} about lifetimes"), None));
+    }
+    s.log("OFTC", "#debian", &line(5000, "bob", "apt about lifetimes", None));
+    s.flush();
+
+    let q =
+        |text, nick, after, before| SearchQuery { text, network: None, buffer: None, nick, after, before, limit: 100 };
+    // Words and sender (case-insensitive), newest first.
+    let hits = s.find(&q("lifetimes", Some("bob"), None, None));
+    assert_eq!(hits.len(), 6);
+    assert_eq!(hits[0].0, "OFTC");
+    assert!(hits.windows(2).all(|w| w[0].2.time >= w[1].2.time));
+    // No words: everything the sender said, within a time window.
+    let hits = s.find(&q("", Some("alice"), Some(1100), Some(1700)));
+    let texts: Vec<&str> = hits.iter().map(|h| &*h.2.text).collect();
+    assert_eq!(texts, ["talk 6 about lifetimes", "talk 4 about lifetimes", "talk 2 about lifetimes"]);
+    let only_rust = SearchQuery { buffer: Some("#RUST"), ..q("talk", None, None, None) };
+    assert_eq!(s.find(&only_rust).len(), 10);
+    assert!(s.find(&q("\"broken (", None, None, None)).is_empty());
+
+    let after = s.load_after("Libera", "#rust", 1250, 3);
+    let times: Vec<i64> = after.iter().map(|l| l.time).collect();
+    assert_eq!(times, [1300, 1400, 1500], "oldest first, strictly after");
 }

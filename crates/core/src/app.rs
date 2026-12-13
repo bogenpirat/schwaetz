@@ -421,6 +421,11 @@ impl App {
         self.history.is_some()
     }
 
+    /// The history store, for queries beyond the buffers in memory.
+    pub fn history_mut(&mut self) -> Option<&mut (dyn HistoryStore + 'static)> {
+        self.history.as_deref_mut()
+    }
+
     /// Fills a freshly created buffer with its most recent logged lines, so reopening a channel
     /// shows the previous conversation (and chathistory only has to fill the gap).
     fn restore_from_history(&mut self, id: BufferId) {
