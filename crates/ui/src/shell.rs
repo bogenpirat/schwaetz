@@ -34,6 +34,8 @@ pub const WM_APP_NET: u32 = WM_APP + 1;
 pub const WM_APP_MEDIA: u32 = WM_APP + 3;
 /// Background work (Twitch API) finished on its worker thread.
 pub const WM_APP_LIVE: u32 = WM_APP + 4;
+/// MCP tool calls are waiting (posted by the MCP server's threads).
+pub const WM_APP_MCP: u32 = WM_APP + 6;
 
 /// A button-like control pressed with the left mouse button (acts on release, like Windows
 /// buttons, and not at all if the pointer was dragged off it).
@@ -218,6 +220,11 @@ pub struct Ui {
     search: Option<Search>,
     /// When Shift was last pressed on its own (0: not, or another key came after it).
     shift_tap: i64,
+    /// The MCP server while it is switched on, and why it could not start.
+    mcp: Option<schwaetz_mcp::Server>,
+    mcp_error: Option<String>,
+    /// `wait_for_message` calls waiting for a matching line.
+    mcp_waiters: Vec<(schwaetz_mcp::Call, schwaetz_mcp::Waiter)>,
 }
 
 thread_local! {
@@ -372,6 +379,9 @@ pub fn run(config: Config, paths: Paths, services: Services, startup_notes: Vec<
         upload_chips: false,
         search: None,
         shift_tap: 0,
+        mcp: None,
+        mcp_error: None,
+        mcp_waiters: Vec::new(),
     });
     let session = crate::session::Session::load(&ui.paths.session_file());
     if let Some(w) = session.sidebar_width {
@@ -390,6 +400,10 @@ pub fn run(config: Config, paths: Paths, services: Services, startup_notes: Vec<
         h.tick(&mut ui.app, now());
     }
     ui.app.connect_auto();
+    if let Err(e) = ui.sync_mcp() {
+        let sb = ui.app.status_buffer;
+        ui.app.print(sb, LineKind::Error, "", &e);
+    }
     ui.after_update();
     UI.with(|c| *c.borrow_mut() = Some(ui));
     unsafe {
@@ -990,6 +1004,7 @@ impl Ui {
                     host.on_lines(&mut self.app, &lines);
                 }
                 self.announce(&lines);
+                self.check_mcp_waiters(&lines);
             }
             for cmd in self.app.take_net_commands() {
                 self.net.send(cmd);
@@ -1122,7 +1137,14 @@ impl Ui {
                     self.app.print(sb, LineKind::Error, "", &format!("Could not save settings: {e}"));
                 }
             }
-            Effect::ConfigChanged => self.apply_appearance(),
+            Effect::ConfigChanged => {
+                self.apply_appearance();
+                // `/set mcp.…` switches the MCP server and its tools too.
+                if let Err(e) = self.sync_mcp() {
+                    let sb = self.app.status_buffer;
+                    self.app.print(sb, LineKind::Error, "", &e);
+                }
+            }
             Effect::OpenUrl(u) => win::open_url(&u),
             Effect::TwitchLive(req) => {
                 self.run_worker("twitch-live", move || WorkerResult::Live(schwaetz_core::helix::check(req)))
@@ -1432,7 +1454,111 @@ impl Ui {
         let infos = self.services.scripts.as_ref().map(|h| h.list(&self.app));
         let scripts = infos.as_deref().map(|i| (i, dir.as_str()));
         let autostart = crate::autostart::enabled(&self.paths);
-        self.form = Some(Box::new(crate::form::Form::settings(&self.app.config, autostart, scripts)));
+        let mut form = crate::form::Form::settings(&self.app.config, autostart, scripts);
+        form.set_button("mcp_copy", "Copy address", &self.mcp_status());
+        self.form = Some(Box::new(form));
+    }
+
+    // ----- MCP server ----------------------------------------------------------------------------
+
+    /// Starts, stops or updates the MCP server to match the settings.
+    fn sync_mcp(&mut self) -> Result<(), String> {
+        let cfg = self.app.config.mcp.clone();
+        let tools = schwaetz_mcp::catalog::enabled(&cfg);
+        if !cfg.enabled {
+            self.stop_mcp();
+            self.mcp_error = None;
+            return Ok(());
+        }
+        // Only the tool switches changed: keep the connections.
+        if let Some(server) = self.mcp.as_ref().filter(|s| s.port() == cfg.port) {
+            server.set_enabled(tools);
+            return Ok(());
+        }
+        self.stop_mcp();
+        let hwnd = self.hwnd.0 as isize;
+        let wake = move || unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_MCP, WPARAM(0), LPARAM(0));
+        };
+        match schwaetz_mcp::Server::start(cfg.port, tools, wake) {
+            Ok(server) => {
+                self.mcp = Some(server);
+                self.mcp_error = None;
+                Ok(())
+            }
+            Err(e) => {
+                let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
+                    format!("MCP: port {} is taken by another program. Choose another port.", cfg.port)
+                } else {
+                    format!("MCP: could not listen on port {}: {e}", cfg.port)
+                };
+                self.mcp_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    fn stop_mcp(&mut self) {
+        for (call, _) in self.mcp_waiters.drain(..) {
+            call.reply(Err("The MCP server was switched off in schwätz.".into()));
+        }
+        self.mcp = None;
+    }
+
+    /// One line about the server for the settings page.
+    fn mcp_status(&self) -> String {
+        match (&self.mcp, &self.mcp_error) {
+            (Some(s), _) => format!("Listening on {}", s.url()),
+            (None, Some(e)) => e.clone(),
+            (None, None) => "Off".into(),
+        }
+    }
+
+    /// Runs the tool calls the MCP server queued.
+    fn process_mcp(&mut self) {
+        let Some(calls) = self.mcp.as_ref().map(|s| s.take_calls()) else { return };
+        if calls.is_empty() {
+            return;
+        }
+        for call in calls {
+            // A call before this one may have switched the server off (`/set mcp.enabled false`).
+            if self.mcp.is_none() {
+                call.reply(Err("The MCP server was switched off in schwätz.".into()));
+                continue;
+            }
+            match schwaetz_mcp::tools::call(self, call.tool.name, &call.args) {
+                schwaetz_mcp::Outcome::Done(r) => call.reply(r),
+                schwaetz_mcp::Outcome::Wait(w) => self.mcp_waiters.push((call, w)),
+            }
+            // Effects and network commands of one call before the next call looks at the model.
+            self.after_update();
+        }
+        self.invalidate();
+    }
+
+    /// Answers `wait_for_message` calls that new lines match.
+    fn check_mcp_waiters(&mut self, lines: &[(BufferId, u64)]) {
+        let mut i = 0;
+        while i < self.mcp_waiters.len() {
+            let w = &self.mcp_waiters[i].1;
+            match lines.iter().find_map(|(b, l)| w.check(&self.app, *b, *l)) {
+                Some(v) => self.mcp_waiters.swap_remove(i).0.reply(Ok(v)),
+                None => i += 1,
+            }
+        }
+    }
+
+    fn expire_mcp_waiters(&mut self) {
+        if self.mcp_waiters.is_empty() {
+            return;
+        }
+        let now = self.app.now;
+        let (due, wait): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.mcp_waiters).into_iter().partition(|(_, w)| w.deadline <= now);
+        self.mcp_waiters = wait;
+        for (call, _) in due {
+            call.reply(Ok(schwaetz_mcp::Waiter::timed_out()));
+        }
     }
 
     /// Runs blocking work (HTTPS) on its own thread; the result comes back through `WM_APP_LIVE`.
@@ -1692,6 +1818,16 @@ impl Ui {
                             if let Some(h) = self.services.scripts.as_mut() {
                                 h.refresh(&mut self.app);
                             }
+                            // So do the MCP server and its tools.
+                            if let Err(e) = self.sync_mcp() {
+                                let note = self.mcp_status();
+                                if let Some(f) = self.form.as_mut() {
+                                    f.set_button("mcp_copy", "Copy address", &note);
+                                    f.error = Some(e);
+                                }
+                                self.invalidate();
+                                return;
+                            }
                             self.form = None;
                             self.after_update();
                         }
@@ -1759,6 +1895,13 @@ impl Ui {
                 if let Some(path) = win::pick_file(self.hwnd, title, filters, &current) {
                     form.set_text(key, &path);
                 }
+            }
+            FormAction::Button("mcp_copy") => {
+                let port = form.text("mcp_port").parse::<u16>().unwrap_or(self.app.config.mcp.port);
+                let url = schwaetz_mcp::url(port);
+                win::set_clipboard(self.hwnd, &url);
+                form.set_button("mcp_copy", "Copy address", &format!("Copied {url}"));
+                self.invalidate();
             }
             FormAction::Button("scripts_folder") => {
                 let dir = self.paths.scripts_dir();
@@ -3296,6 +3439,10 @@ impl Ui {
                 self.process_net();
                 Some(LRESULT(0))
             }
+            WM_APP_MCP => {
+                self.process_mcp();
+                Some(LRESULT(0))
+            }
             WM_TIMER => {
                 match wp.0 {
                     TIMER_TICK => {
@@ -3304,6 +3451,7 @@ impl Ui {
                         if let Some(h) = self.services.scripts.as_mut() {
                             h.tick(&mut self.app, t);
                         }
+                        self.expire_mcp_waiters();
                         self.process_net();
                         self.after_update();
                         // Countdown/lag text in the topic bar.
@@ -4104,6 +4252,49 @@ impl Ui {
             let th_h = (inner.h * inner.h / content).max(20.0);
             let ty = inner.y + (inner.h - th_h) * (c.scroll / (content - inner.h).max(1.0));
             p.fill_round(Rect::new(r.right() - 7.0, ty, 4.0, th_h), 2.0, th.scrollbar);
+        }
+    }
+}
+
+/// MCP tools reach the model, scripts and window through the UI.
+impl schwaetz_mcp::Host for Ui {
+    fn app(&mut self) -> &mut App {
+        &mut self.app
+    }
+
+    fn scripts(&mut self) -> Option<(&mut App, &mut dyn ScriptHost)> {
+        let host = self.services.scripts.as_deref_mut()?;
+        Some((&mut self.app, host))
+    }
+
+    fn input(&mut self, buffer: BufferId, text: &str) {
+        self.run_input(buffer, text);
+    }
+
+    fn set_draft(&mut self, buffer: BufferId, text: &str, focus: bool) {
+        if let Some(b) = self.app.buffer_mut(buffer) {
+            b.input.draft = text.to_owned();
+            b.input.pos = None;
+        }
+        // The shown buffer's draft lives in the input box until it is left.
+        if self.shown_buffer == Some(buffer) {
+            self.input.set_text(text, None);
+        }
+        if focus {
+            self.app.switch_to(buffer);
+        }
+        self.app.dirty.input = true;
+    }
+
+    fn show_buffer(&mut self, buffer: BufferId) {
+        self.app.switch_to(buffer);
+    }
+
+    fn notify(&mut self, title: &str, body: &str) {
+        let sb = self.app.status_buffer;
+        if self.toasts.show(title, body, sb).is_err() {
+            self.notify_buffer = Some(sb);
+            self.tray.notify(title, body);
         }
     }
 }

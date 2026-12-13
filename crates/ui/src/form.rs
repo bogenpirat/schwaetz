@@ -58,12 +58,19 @@ pub struct Field {
     pub browse: bool,
     /// Starts a group of related fields on its page, captioned with this.
     pub group: Option<&'static str>,
+    /// The switch (its key) this field depends on: shown indented, and dimmed while that is off.
+    pub parent: Option<&'static str>,
 }
 
 impl Field {
     /// Starts a captioned group of related fields with this one.
     fn group(self, caption: &'static str) -> Field {
         Field { group: Some(caption), ..self }
+    }
+
+    /// Makes this field depend on the switch `key` (indented below it, dimmed while it is off).
+    fn under(self, key: &'static str) -> Field {
+        Field { parent: Some(key), ..self }
     }
 }
 
@@ -133,7 +140,7 @@ pub struct Form {
 fn text(key: &'static str, label: &'static str, hint: &'static str, value: &str) -> Field {
     let mut e = Editor::single_line();
     e.set_text(value, None);
-    Field { browse: false, group: None, key, label, hint, kind: FieldKind::Text(e) }
+    Field { browse: false, group: None, parent: None, key, label, hint, kind: FieldKind::Text(e) }
 }
 
 /// A text field for a file path, with a "Browse…" button.
@@ -145,22 +152,23 @@ fn password(key: &'static str, label: &'static str, stored: bool) -> Field {
     let mut e = Editor::single_line();
     e.masked = true;
     let hint = if stored { "stored — leave empty to keep" } else { "not set" };
-    Field { browse: false, group: None, key, label, hint, kind: FieldKind::Password(e, stored) }
+    Field { browse: false, group: None, parent: None, key, label, hint, kind: FieldKind::Password(e, stored) }
 }
 
 fn check(key: &'static str, label: &'static str, value: bool) -> Field {
-    Field { browse: false, group: None, key, label, hint: "", kind: FieldKind::Check(value) }
+    Field { browse: false, group: None, parent: None, key, label, hint: "", kind: FieldKind::Check(value) }
 }
 
 fn choice(key: &'static str, label: &'static str, options: Vec<(&'static str, &'static str)>, value: &str) -> Field {
     let idx = options.iter().position(|(v, _)| *v == value).unwrap_or(0);
-    Field { browse: false, group: None, key, label, hint: "", kind: FieldKind::Choice(options, idx) }
+    Field { browse: false, group: None, parent: None, key, label, hint: "", kind: FieldKind::Choice(options, idx) }
 }
 
 fn button(key: &'static str, label: &'static str, caption: &str) -> Field {
     Field {
         browse: false,
         group: None,
+        parent: None,
         key,
         label,
         hint: "",
@@ -171,7 +179,7 @@ fn button(key: &'static str, label: &'static str, caption: &str) -> Field {
 fn script_row(s: &ScriptInfo) -> Field {
     let (note, failed) = script_note(s);
     let kind = FieldKind::Script { name: s.name.clone(), file: s.file.clone(), enabled: s.enabled, note, failed };
-    Field { browse: false, group: None, key: "script", label: "", hint: "", kind }
+    Field { browse: false, group: None, parent: None, key: "script", label: "", hint: "", kind }
 }
 
 /// One line about a script's state, and whether it is an error.
@@ -232,7 +240,7 @@ fn sections(fields: &[Field]) -> Vec<(&'static str, Range<usize>)> {
 }
 
 fn header(label: &'static str) -> Field {
-    Field { browse: false, group: None, key: "", label, hint: "", kind: FieldKind::Header }
+    Field { browse: false, group: None, parent: None, key: "", label, hint: "", kind: FieldKind::Header }
 }
 
 impl Form {
@@ -506,6 +514,7 @@ impl Form {
             check("close_to_tray", "Close to tray", g.close_to_tray),
         ];
         let mut fields = fields;
+        fields.extend(Self::mcp_fields(&c.mcp));
         if let Some((infos, dir)) = scripts {
             fields.push(header("Scripts"));
             let mut folder = button("scripts_folder", "Folder", "Open scripts folder");
@@ -522,6 +531,26 @@ impl Form {
             fields.extend(infos.iter().map(script_row));
         }
         Form::new("Settings".into(), FormKind::Settings, fields)
+    }
+
+    /// The MCP page: the server switch, its port and address, then each tool group's switch
+    /// with the switches of its tools below it.
+    fn mcp_fields(m: &schwaetz_core::config::Mcp) -> Vec<Field> {
+        use schwaetz_mcp::catalog::{GROUPS, TOOLS};
+        let mut fields = vec![
+            header("MCP"),
+            check("mcp_enabled", "Let AI assistants on this computer use schwätz (MCP server)", m.enabled)
+                .group("Server"),
+            text("mcp_port", "Port", "7667", &m.port.to_string()),
+            button("mcp_copy", "Address", "Copy address"),
+        ];
+        for g in GROUPS {
+            fields.push(check(g.setting, g.switch_label, m.group_enabled(g.id)).group(g.title));
+            for t in TOOLS.iter().filter(|t| t.group == g.id) {
+                fields.push(check(t.setting, t.label, m.tool_switch(t.name)).under(g.setting));
+            }
+        }
+        fields
     }
 
     fn field(&self, key: &str) -> Option<&Field> {
@@ -717,6 +746,28 @@ impl Form {
         c.general.history_days = history_days;
         c.general.minimize_to_tray = self.check("minimize_to_tray");
         c.general.close_to_tray = self.check("close_to_tray");
+        self.apply_mcp(&mut c.mcp)
+    }
+
+    fn apply_mcp(&self, m: &mut schwaetz_core::config::Mcp) -> Result<(), String> {
+        use schwaetz_mcp::catalog::{GROUPS, TOOLS};
+        if self.field("mcp_enabled").is_none() {
+            return Ok(());
+        }
+        m.port = match self.text("mcp_port") {
+            p if p.is_empty() => schwaetz_core::config::Mcp::DEFAULT_PORT,
+            p => p
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| self.fail("mcp_port", "The MCP port must be a number from 1 to 65535."))?,
+        };
+        m.enabled = self.check("mcp_enabled");
+        // Names this version doesn't know (from another version) keep their state.
+        m.disabled_groups.retain(|g| GROUPS.iter().all(|k| !k.id.eq_ignore_ascii_case(g)));
+        m.disabled_groups.extend(GROUPS.iter().filter(|g| !self.check(g.setting)).map(|g| g.id.to_owned()));
+        m.disabled_tools.retain(|t| TOOLS.iter().all(|k| !k.name.eq_ignore_ascii_case(t)));
+        m.disabled_tools.extend(TOOLS.iter().filter(|t| !self.check(t.setting)).map(|t| t.name.to_owned()));
         Ok(())
     }
 
@@ -809,7 +860,9 @@ impl Form {
             let focused = i == self.focus;
             let open = self.dropdown.is_some_and(|(d, _)| d == i);
             let caption_h = self.caption_h(i);
+            let dimmed = self.fields[i].parent.is_some_and(|p| !self.check(p));
             let field = &mut self.fields[i];
+            let indent = if field.parent.is_some() { 20.0 } else { 0.0 };
             if let Some(caption) = field.group {
                 // Caption with a hairline running to the right edge, just above the group.
                 let cl = text.layout(caption, &f.ui_semibold, list.w - 32.0, 20.0);
@@ -833,8 +886,8 @@ impl Form {
             // Switches sit at the right edge, so their labels can use the whole row.
             let label_w =
                 if matches!(field.kind, FieldKind::Check(_)) { ctl.right() - list.x - 76.0 } else { LABEL_W - 28.0 };
-            let l = text.layout(field.label, &f.ui, label_w, 20.0);
-            p.text(&l, list.x + 16.0, y + 11.0, th.text);
+            let l = text.layout(field.label, &f.ui, label_w - indent, 20.0);
+            p.text(&l, list.x + 16.0 + indent, y + 11.0, if dimmed { th.text_dim } else { th.text });
             match &mut field.kind {
                 FieldKind::Text(ed) | FieldKind::Password(ed, _) => {
                     p.fill_round(ctl, 6.0, th.input_bg);
@@ -875,6 +928,10 @@ impl Form {
                 FieldKind::Check(on) => {
                     let bx = Rect::new(ctl.right() - 40.0, ctl.y + (ctl.h - 20.0) / 2.0, 36.0, 20.0);
                     draw_switch(p, th, anims, Control::DialogField(i), bx, *on, focused);
+                    if dimmed {
+                        // Off with its group: faded, though it keeps (and can change) its own state.
+                        p.fill_round(bx.inset(-1.0, -1.0), 11.0, with_alpha(th.panel_bg, 0.55));
+                    }
                 }
                 FieldKind::Script { file, enabled, note, failed, .. } => {
                     // File name in the label column, state beside it, switch at the right edge.
@@ -1344,6 +1401,43 @@ mod tests {
     }
 
     #[test]
+    fn mcp_page_switches_groups_and_tools() {
+        let mut c = Config::default();
+        c.mcp.disabled_tools = vec!["from_a_newer_version".into(), "catch_up".into()];
+        let mut f = Form::settings(&c, false, None);
+        assert!(!f.check("mcp_enabled"));
+        assert!(f.check("mcp_group:write") && f.check("mcp_tool:send_message"));
+        assert!(!f.check("mcp_tool:catch_up"));
+        let page = f.sections.iter().position(|(t, _)| *t == "MCP").unwrap();
+        let send = f.fields.iter().find(|x| x.key == "mcp_tool:send_message").unwrap();
+        assert_eq!(send.parent, Some("mcp_group:write"));
+        assert!(f.sections[page].1.contains(&f.fields.iter().position(|x| x.key == "mcp_copy").unwrap()));
+
+        let toggle = |f: &mut Form, key: &str| {
+            if let Some(FieldKind::Check(on)) = f.fields.iter_mut().find(|x| x.key == key).map(|x| &mut x.kind) {
+                *on = !*on;
+            }
+        };
+        toggle(&mut f, "mcp_enabled");
+        toggle(&mut f, "mcp_group:write");
+        toggle(&mut f, "mcp_tool:catch_up");
+        toggle(&mut f, "mcp_tool:list_scripts");
+        set(&mut f, "mcp_port", "8123");
+        f.apply_settings(&mut c).unwrap();
+        assert!(c.mcp.enabled);
+        assert_eq!(c.mcp.port, 8123);
+        assert_eq!(c.mcp.disabled_groups, ["write"]);
+        assert_eq!(c.mcp.disabled_tools, ["from_a_newer_version", "list_scripts"]);
+        assert!(c.mcp.tool_switch("send_message"), "the tool keeps its own switch");
+
+        set(&mut f, "mcp_port", "70000");
+        assert!(f.apply_settings(&mut c).unwrap_err().contains("port"));
+        set(&mut f, "mcp_port", "");
+        f.apply_settings(&mut c).unwrap();
+        assert_eq!(c.mcp.port, schwaetz_core::config::Mcp::DEFAULT_PORT);
+    }
+
+    #[test]
     fn script_switches_apply_immediately() {
         let info = |name: &str, enabled: bool| ScriptInfo {
             name: name.into(),
@@ -1383,7 +1477,10 @@ mod tests {
         assert!(!f.check("autostart"));
         assert!(Form::settings(&c, true, None).check("autostart"));
         let pages: Vec<_> = f.sections.iter().map(|(t, _)| *t).collect();
-        assert_eq!(pages, ["Identity", "Appearance", "Chat", "Notifications", "Link previews", "History & window"]);
+        assert_eq!(
+            pages,
+            ["Identity", "Appearance", "Chat", "Notifications", "Link previews", "History & window", "MCP"]
+        );
 
         // An error on another page brings that page and field up.
         set(&mut f, "nick", "");

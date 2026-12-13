@@ -176,6 +176,9 @@ Only HTTPS is fetched.
 `[scripts]`: `disabled` (script file names without extension that are switched off; see
 [scripting](scripting.md)).
 
+`[mcp]`: `enabled` (off by default), `port` (7667), `disabled_groups`, `disabled_tools`: the MCP
+server for AI assistants and which of its tools are offered; see [MCP](mcp.md).
+
 ## Image uploads (`[uploads]`)
 
 Pasting an image (**Ctrl+V**) or dropping image files into a channel or query uploads them to

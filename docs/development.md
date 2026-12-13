@@ -65,6 +65,7 @@ before releasing, run `cargo about generate about.hbs -o THIRD-PARTY-LICENSES.ht
 | `crates/core`    | Application model: buffers, commands, config, highlights, Twitch, ZNC   |
 | `crates/store`   | SQLite history with full-text search, text logs                         |
 | `crates/media`   | Image decoding (WIC) and link previews                                  |
+| `crates/mcp`     | MCP server for AI assistants: HTTP, JSON-RPC, tools                     |
 | `crates/script`  | JavaScript/TypeScript scripting (QuickJS, oxc)                          |
 | `crates/ui`      | Win32 + Direct2D user interface                                         |
 | `crates/app`     | The `schwaetz.exe` binary                                               |

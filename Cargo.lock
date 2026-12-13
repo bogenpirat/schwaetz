@@ -1642,6 +1642,7 @@ dependencies = [
  "regex-lite",
  "schwaetz-client",
  "schwaetz-core",
+ "schwaetz-mcp",
  "schwaetz-media",
  "schwaetz-net",
  "schwaetz-proto",

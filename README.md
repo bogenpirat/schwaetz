@@ -18,7 +18,8 @@ Modern IRCv3, bouncers and Twitch, in one small executable.</p>
 [Features](#features) ·
 [Building](#building) ·
 [Configuration](docs/configuration.md) ·
-[Scripting](docs/scripting.md)
+[Scripting](docs/scripting.md) ·
+[MCP](docs/mcp.md)
 
 <br>
 
@@ -38,6 +39,9 @@ Modern IRCv3, bouncers and Twitch, in one small executable.</p>
 - **Bouncers.** ZNC and soju, including playback of missed messages.
 - **Twitch.** Badges, name colours, emotes with completion, live status, sign in with Twitch.
 - **Scriptable.** JavaScript or TypeScript, built in; see [scripting](docs/scripting.md).
+- **AI assistants.** An optional MCP server lets Claude Code and other assistants catch you up,
+  search your history, draft replies or write scripts, with a switch for every tool; see
+  [MCP](docs/mcp.md).
 - **Comfortable.** Quick switcher (**Ctrl+J** or double **Shift**), in-buffer regex
   search (**Ctrl+F**), searchable history, highlights, notifications, tray icon, logs. Paste or
   drop an image and its Imgur link lands in your message.

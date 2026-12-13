@@ -18,6 +18,7 @@ schwaetz-store = { path = "crates/store" }
 schwaetz-media = { path = "crates/media" }
 schwaetz-script = { path = "crates/script", default-features = false }
 schwaetz-ui = { path = "crates/ui" }
+schwaetz-mcp = { path = "crates/mcp" }
 
 memchr = "2.7"
 tokio = { version = "1.47", default-features = false }
