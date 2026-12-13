@@ -1,0 +1,18 @@
+[package]
+name = "schwaetz-mcp"
+description = "MCP server: lets AI assistants on this computer read and use schwätz over HTTP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+schwaetz-core.workspace = true
+schwaetz-client.workspace = true
+schwaetz-net.workspace = true
+schwaetz-proto.workspace = true
+serde_json.workspace = true
+regex-lite.workspace = true
+
+[dev-dependencies]
+schwaetz-store.workspace = true

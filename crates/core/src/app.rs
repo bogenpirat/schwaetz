@@ -534,6 +534,15 @@ impl App {
         self.dirty = Dirty { sidebar: true, lines: true, nicklist: true, topic: true, input: true };
     }
 
+    /// Marks a buffer as read up to its newest line, also on the server (draft/read-marker).
+    pub fn mark_read(&mut self, id: BufferId) {
+        let Some(b) = self.buffer_mut(id) else { return };
+        b.mark_read();
+        self.sync_read_marker(id);
+        self.dirty.sidebar = true;
+        self.dirty.lines = true;
+    }
+
     /// Sends the read marker to the server (draft/read-marker) for a buffer being left.
     fn sync_read_marker(&mut self, id: BufferId) {
         let Some(b) = self.buffer(id) else { return };

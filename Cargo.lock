@@ -1561,6 +1561,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "schwaetz-mcp"
+version = "1.2.0"
+dependencies = [
+ "regex-lite",
+ "schwaetz-client",
+ "schwaetz-core",
+ "schwaetz-net",
+ "schwaetz-proto",
+ "schwaetz-store",
+ "serde_json",
+]
+
+[[package]]
 name = "schwaetz-media"
 version = "1.2.0"
 dependencies = [

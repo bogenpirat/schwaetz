@@ -18,6 +18,7 @@ pub struct Config {
     pub uploads: Uploads,
     #[serde(default, skip_serializing_if = "Scripts::is_default")]
     pub scripts: Scripts,
+    pub mcp: Mcp,
     #[serde(rename = "ignore", skip_serializing_if = "Vec::is_empty")]
     pub ignores: Vec<IgnoreRule>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -41,6 +42,43 @@ impl Scripts {
 
     pub fn is_enabled(&self, name: &str) -> bool {
         !self.disabled.iter().any(|d| d.eq_ignore_ascii_case(name))
+    }
+}
+
+/// `[mcp]`: the MCP server that lets AI assistants on this computer use schwätz over HTTP.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Mcp {
+    /// Listen for MCP clients on `127.0.0.1:port`.
+    pub enabled: bool,
+    pub port: u16,
+    /// Tool groups switched off as a whole (their tools keep their own switches).
+    pub disabled_groups: Vec<String>,
+    /// Single tools switched off.
+    pub disabled_tools: Vec<String>,
+}
+
+impl Default for Mcp {
+    fn default() -> Self {
+        Mcp { enabled: false, port: Mcp::DEFAULT_PORT, disabled_groups: Vec::new(), disabled_tools: Vec::new() }
+    }
+}
+
+impl Mcp {
+    pub const DEFAULT_PORT: u16 = 7667;
+
+    pub fn group_enabled(&self, group: &str) -> bool {
+        !self.disabled_groups.iter().any(|g| g.eq_ignore_ascii_case(group))
+    }
+
+    /// Whether a tool's own switch is on (its group may still be off).
+    pub fn tool_switch(&self, tool: &str) -> bool {
+        !self.disabled_tools.iter().any(|t| t.eq_ignore_ascii_case(tool))
+    }
+
+    /// Whether a tool is offered: its group and its own switch are on.
+    pub fn tool_enabled(&self, group: &str, tool: &str) -> bool {
+        self.group_enabled(group) && self.tool_switch(tool)
     }
 }
 
@@ -554,6 +592,21 @@ mod tests {
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back, c);
         assert_eq!(back.networks[0].autojoin_list()[1], ("#secret".into(), Some("key".into())));
+    }
+
+    #[test]
+    fn mcp_switches() {
+        let c: Config = toml::from_str(
+            "[mcp]\nenabled = true\ndisabled_groups = [\"write\"]\ndisabled_tools = [\"read_messages\"]\n",
+        )
+        .unwrap();
+        assert!(c.mcp.enabled);
+        assert_eq!(c.mcp.port, Mcp::DEFAULT_PORT);
+        assert!(!c.mcp.tool_enabled("write", "send_message"));
+        assert!(c.mcp.tool_switch("send_message"));
+        assert!(!c.mcp.tool_enabled("read", "read_messages"));
+        assert!(c.mcp.tool_enabled("read", "search_history"));
+        assert!(!Config::default().mcp.enabled);
     }
 
     #[test]
