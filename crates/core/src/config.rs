@@ -391,6 +391,10 @@ pub struct NetworkConfig {
     /// within `general.smart_filter_secs`) or "none"; unset shows them except on Twitch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joins_parts: Option<String>,
+    /// Channels that override `joins_parts` ("all", "smart" or "none"), by case-folded name; set
+    /// with the chat pane's "Show joins and parts" toggle.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub channel_joins_parts: BTreeMap<String, String>,
 }
 
 impl Default for NetworkConfig {
@@ -435,6 +439,7 @@ impl Default for NetworkConfig {
             channel_order: Vec::new(),
             unread_badges: None,
             joins_parts: None,
+            channel_joins_parts: BTreeMap::new(),
         }
     }
 }
@@ -474,6 +479,11 @@ impl NetworkConfig {
     /// The `joins_parts` mode in effect.
     pub fn joins_parts_mode(&self) -> &str {
         self.joins_parts.as_deref().unwrap_or(Self::default_joins_parts(self.kind))
+    }
+
+    /// The `joins_parts` mode in effect in a channel, given by its case-folded name.
+    pub fn channel_joins_parts_mode(&self, folded: &str) -> &str {
+        self.channel_joins_parts.get(folded).map_or_else(|| self.joins_parts_mode(), String::as_str)
     }
 
     /// The `joins_parts` mode of a network that doesn't set one: hidden on Twitch, where
@@ -584,6 +594,7 @@ mod tests {
             autojoin: vec!["#rust".into(), "#secret key".into()],
             sasl: SaslMechanism::ScramSha256,
             sasl_username: Some("me".into()),
+            channel_joins_parts: [("#rust".into(), "none".into())].into(),
             ..Default::default()
         });
         c.aliases.insert("j".into(), "/join $1-".into());

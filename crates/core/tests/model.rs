@@ -176,6 +176,80 @@ fn joins_parts_default_to_hidden_on_twitch_only() {
     assert!(b.lines.iter().any(|l| l.kind == LineKind::Join && &*l.nick == "bob" && l.flags.has(LineFlags::FILTERED)));
 }
 
+/// A history store holding lines given up front; like the real one, it keeps no filter state.
+struct StoredLines(Vec<schwaetz_core::Line>);
+
+impl schwaetz_core::services::HistoryStore for StoredLines {
+    fn log(&mut self, _: &str, _: &str, _: &schwaetz_core::Line) {}
+    fn load_before(&mut self, _: &str, _: &str, before: i64, _: usize) -> Vec<schwaetz_core::Line> {
+        self.0.iter().filter(|l| l.time < before).cloned().collect()
+    }
+    fn search(
+        &mut self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: usize,
+    ) -> Vec<(String, String, schwaetz_core::Line)> {
+        Vec::new()
+    }
+    fn last_seen(&mut self, _: &str) -> Option<i64> {
+        None
+    }
+}
+
+#[test]
+fn joins_parts_can_be_shown_per_channel() {
+    let mut h = Harness::new(NetworkKind::Twitch, &[]);
+    let stored = schwaetz_core::Line {
+        id: 0,
+        time: T0 - 1000,
+        kind: LineKind::Join,
+        flags: LineFlags::default(),
+        nick: "earlier".into(),
+        prefix: None,
+        text: "earlier has joined".into(),
+        extra: None,
+    };
+    h.app.set_history(Box::new(StoredLines(vec![stored])));
+    h.connect();
+    h.lines(&[
+        ":tmi.twitch.tv 001 me :hi",
+        ":tmi.twitch.tv 376 me :>",
+        ":me!me@me.tmi.twitch.tv JOIN #chan",
+        ":me!me@me.tmi.twitch.tv JOIN #other",
+        ":bob!bob@bob.tmi.twitch.tv JOIN #chan",
+        ":bob!bob@bob.tmi.twitch.tv JOIN #other",
+    ]);
+    let shown = |h: &Harness, chan: &str, nick: &str| {
+        let b = h.app.buffer(h.buffer(chan)).unwrap();
+        let l = b.lines.iter().find(|l| l.kind == LineKind::Join && &*l.nick == nick).unwrap();
+        !l.flags.has(LineFlags::FILTERED)
+    };
+    let (chan, other) = (h.buffer("#chan"), h.buffer("#other"));
+    assert!(!h.app.joins_parts_shown(chan));
+    assert!(!shown(&h, "#chan", "bob"));
+    assert!(!shown(&h, "#chan", "earlier"), "joins restored from the log are hidden too");
+    h.app.take_effects();
+
+    // Shown in one channel: the joins already there appear, the other channel keeps the network's.
+    h.app.set_joins_parts_shown(chan, true);
+    assert!(h.app.joins_parts_shown(chan) && !h.app.joins_parts_shown(other));
+    assert!(shown(&h, "#chan", "bob") && shown(&h, "#chan", "earlier"));
+    assert!(!shown(&h, "#other", "bob"));
+    let cfg = &h.app.config.networks[0].channel_joins_parts;
+    assert_eq!(cfg.iter().collect::<Vec<_>>(), [(&"#chan".to_owned(), &"all".to_owned())], "saved");
+    assert!(h.app.take_effects().iter().any(|e| matches!(e, Effect::SaveConfig)));
+    h.lines(&[":carol!carol@carol.tmi.twitch.tv JOIN #chan"]);
+    assert!(shown(&h, "#chan", "carol"));
+
+    // Hidden again, as the network has it: the channel follows the network once more.
+    h.app.set_joins_parts_shown(chan, false);
+    assert!(!shown(&h, "#chan", "bob") && !shown(&h, "#chan", "carol"));
+    assert!(h.app.config.networks[0].channel_joins_parts.is_empty());
+    assert!(h.app.networks[&h.net].cfg.channel_joins_parts.is_empty());
+}
+
 #[test]
 fn netsplit_quits_are_folded() {
     let mut h = Harness::new(NetworkKind::Irc, &[]);

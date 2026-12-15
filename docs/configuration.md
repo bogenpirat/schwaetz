@@ -41,6 +41,7 @@ auto_connect = true
 | `twitch_live_first` | Twitch: list live channels before offline ones in the sidebar, each group in your arranged order |
 | `unread_badges` | Unread badges for this network: `all`, `highlights` or `none` (unset: as in `[appearance]`) |
 | `joins_parts` | Joins, parts, quits and nick changes of others: `all`, `smart` (only for people who spoke within `smart_filter_secs`) or `none` (unset: `none` on Twitch, `all` elsewhere) |
+| `channel_joins_parts` | Channels that override `joins_parts`, e.g. `{ "#somechannel" = "all" }`; in Twitch channels, set by **Show joins and parts** in the chat's right-click menu |
 | `channel_order` | Sidebar order of the channels; drag channels in the sidebar to arrange them (empty = alphabetical, unlisted channels go last) |
 
 Secrets: `/secret <network> sasl <password>`, `/secret <network> pass <password>`,

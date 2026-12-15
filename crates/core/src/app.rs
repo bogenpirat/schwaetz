@@ -18,7 +18,7 @@ use schwaetz_net::{
     ClientCert, ConnectParams, FloodControl, NetCommand, NetEvent, NetworkId, Reconnect, ServerAddr, TlsInfo,
 };
 use schwaetz_proto::{Message, Source, ctcp, format as fmt};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 /// Messages older than this when received live are treated as playback (no notifications).
@@ -1920,11 +1920,10 @@ impl App {
         own: bool,
         history: bool,
     ) {
-        let net = &self.networks[&net_id];
-        let cm = net.session.casemapping();
+        let cm = self.networks[&net_id].session.casemapping();
         let window = self.config.general.smart_filter_secs as i64 * 1000;
         let filtered = !own
-            && match net.cfg.joins_parts_mode() {
+            && match self.joins_parts_mode(bid) {
                 "none" => true,
                 "all" => false,
                 _ => self
@@ -1941,6 +1940,73 @@ impl App {
         line.flags.set(LineFlags::OWN, own);
         line.flags.set(LineFlags::HISTORY, history);
         self.add_line(bid, line, Activity::None);
+    }
+
+    /// The `joins_parts` mode in effect in a buffer: its channel's own, else its network's.
+    fn joins_parts_mode(&self, bid: BufferId) -> &str {
+        let Some(b) = self.buffer(bid) else { return "all" };
+        let Some(net) = b.network.and_then(|n| self.networks.get(&n)) else { return "all" };
+        net.cfg.channel_joins_parts_mode(&net.session.casemapping().fold(&b.name))
+    }
+
+    /// Whether a buffer shows the joins and parts of others (all of them, or the smart filter's).
+    pub fn joins_parts_shown(&self, bid: BufferId) -> bool {
+        self.joins_parts_mode(bid) != "none"
+    }
+
+    /// Shows or hides the joins and parts of others in a channel, the lines already there
+    /// included, and stores that in the config. A channel set back to what its network does
+    /// follows the network again.
+    pub fn set_joins_parts_shown(&mut self, bid: BufferId, shown: bool) {
+        let Some(b) = self.buffer(bid).filter(|b| b.kind == BufferKind::Channel) else { return };
+        let Some(net_id) = b.network else { return };
+        let name = b.name.clone();
+        let Some(n) = self.networks.get_mut(&net_id) else { return };
+        let key = n.session.casemapping().fold(&name).into_owned();
+        let follows_network = (n.cfg.joins_parts_mode() != "none") == shown;
+        let mode = (!follows_network).then(|| if shown { "all" } else { "none" }.to_owned());
+        let set = |c: &mut NetworkConfig| match &mode {
+            Some(m) => c.channel_joins_parts.insert(key.clone(), m.clone()),
+            None => c.channel_joins_parts.remove(&key),
+        };
+        set(&mut n.cfg);
+        let net_name = n.cfg.name.clone();
+        if let Some(c) = self.config.networks.iter_mut().find(|c| c.name == net_name) {
+            set(c);
+            self.effects.push(Effect::SaveConfig);
+        }
+        self.refilter_membership(bid);
+    }
+
+    /// Applies the buffer's `joins_parts` mode to the join, part, quit and nick lines it holds,
+    /// the smart filter going by who spoke in the lines before each.
+    fn refilter_membership(&mut self, bid: BufferId) {
+        let Some(net_id) = self.buffer(bid).and_then(|b| b.network) else { return };
+        let Some(net) = self.networks.get(&net_id) else { return };
+        let cm = net.session.casemapping();
+        let mode = self.joins_parts_mode(bid).to_owned();
+        let window = self.config.general.smart_filter_secs as i64 * 1000;
+        let active = self.active == bid;
+        let Some(b) = self.buffer_mut(bid) else { return };
+        let mut spoke: HashMap<String, i64> = HashMap::new();
+        for l in b.lines.iter_mut().filter(|l| !l.flags.has(LineFlags::OWN)) {
+            match l.kind {
+                LineKind::Join | LineKind::Part | LineKind::Quit | LineKind::Nick | LineKind::Netsplit => {
+                    let filtered = match mode.as_str() {
+                        "none" => true,
+                        "all" => false,
+                        _ => spoke.get(cm.fold(&l.nick).as_ref()).is_none_or(|t| l.time - *t > window),
+                    };
+                    l.flags.set(LineFlags::FILTERED, filtered);
+                }
+                LineKind::Message | LineKind::Action | LineKind::Notice => {
+                    spoke.insert(cm.fold(&l.nick).into_owned(), l.time);
+                }
+                _ => {}
+            }
+        }
+        b.generation += 1;
+        self.dirty.lines |= active;
     }
 
     /// Appends a nick to a recent netsplit summary line instead of adding a new line.
@@ -2116,6 +2182,8 @@ impl App {
         }
         b.generation += 1;
         self.dirty.lines |= active;
+        // The log keeps no filter state: hide what the channel's mode hides.
+        self.refilter_membership(buffer);
     }
 
     /// Scroll-back reached the top of a buffer: ask the server (CHATHISTORY) or the local database.

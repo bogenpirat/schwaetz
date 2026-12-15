@@ -2904,13 +2904,21 @@ impl Ui {
                         items.push(MenuItem::Item(4, "View raw message"));
                         items.push(MenuItem::Separator);
                     }
+                    let id = self.app.active;
+                    let b = self.app.active_buffer();
+                    let twitch_channel = b.kind == BufferKind::Channel
+                        && b.network.and_then(|n| self.app.network(n)).is_some_and(|n| n.is_twitch());
+                    let joins_shown = self.app.joins_parts_shown(id);
+                    if twitch_channel {
+                        items.push(MenuItem::Check(5, "Show joins and parts", joins_shown));
+                        items.push(MenuItem::Separator);
+                    }
                     items.push(MenuItem::Item(3, "Clear buffer"));
                     match win::popup_menu(self.hwnd, &items) {
                         1 => {
                             self.copy();
                         }
                         3 => {
-                            let id = self.app.active;
                             if let Some(b) = self.app.buffer_mut(id) {
                                 b.clear();
                             }
@@ -2919,6 +2927,10 @@ impl Ui {
                             if let Some(raw) = raw {
                                 self.overlay = Some(Overlay::Raw { raw, scroll: 0.0, content_h: 0.0 });
                             }
+                        }
+                        5 => {
+                            self.app.set_joins_parts_shown(id, !joins_shown);
+                            self.after_update();
                         }
                         _ => {}
                     }
