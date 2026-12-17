@@ -1,6 +1,7 @@
 //! The main window: owns the model, services and widgets, and routes Win32 messages.
 
 use crate::chat::{ChatView, Ctx, Hit, LinkTarget};
+use crate::completion::{self, Completion, Items, Kind, Word};
 use crate::editor::Editor;
 use crate::gfx::{Gfx, Painter, Rect, rgba, with_alpha};
 use crate::lists::{NickList, Sidebar, SidebarButton};
@@ -8,7 +9,9 @@ use crate::overlay::{ConfirmAction, Overlay, OverlayClick, draw_field};
 use crate::text::{self, Brushes, Text};
 use crate::theme::Theme;
 use crate::win::{self, MenuItem, Tray};
+use schwaetz_core::commands::CommandEntry;
 use schwaetz_core::emote_providers::largest_emote_url;
+use schwaetz_core::emotes::EmoteEntry;
 use schwaetz_core::services::{HistoryStore, ScriptHost};
 use schwaetz_core::{
     App, BufferId, BufferKind, Config, ConnState, Effect, LineKind, NetworkConfig, NetworkKind, NotifyLevel, Paths,
@@ -18,6 +21,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient};
 const PBT_APMRESUMEAUTOMATIC: u32 = 0x12;
 const PBT_APMRESUMESUSPEND: u32 = 0x07;
@@ -47,21 +51,9 @@ enum Pressed {
     ReplyClose,
     JumpPill,
     OpenStream,
-    /// A row of the emote completion list.
+    /// A row of the command or emote list.
     Completion(usize),
     Chat(Hit),
-}
-
-/// The emote list shown while typing `:word` in a Twitch channel.
-struct EmoteCompletion {
-    /// Byte offset of the `:` in the input; the text up to the caret is replaced on accept.
-    colon: usize,
-    query: String,
-    items: Vec<schwaetz_core::emotes::EmoteEntry>,
-    selected: usize,
-    scroll: f32,
-    /// Where the list was drawn (for the mouse).
-    rect: Rect,
 }
 
 /// Search mode (Ctrl+F): the input box holds a pattern and the chat shows only matching lines.
@@ -76,9 +68,6 @@ struct Search {
 
 /// Longest pause between the two Shift presses that open the quick switcher.
 const DOUBLE_TAP_MS: i64 = 400;
-
-/// Height of one emote row in the completion list.
-const COMPLETION_ROW: f32 = 32.0;
 
 enum WorkerResult {
     Live(schwaetz_core::helix::LiveResult),
@@ -205,13 +194,13 @@ pub struct Ui {
     middle_pressed: Option<BufferId>,
     /// Pointer height where a channel row was pressed (a drag starts a few pixels away).
     row_drag_from: f32,
-    /// Emote completion list for a `:word` being typed.
-    completion: Option<EmoteCompletion>,
-    /// Byte offset of the `:` whose completion was dismissed with Esc (stays closed for it).
+    /// List of commands or emotes for the `/word` or `:word` being typed.
+    completion: Option<Completion>,
+    /// Where the word starts whose completion was dismissed with Esc (stays closed for it).
     completion_dismissed: Option<usize>,
-    /// What the completion was last computed for: (`:` offset, query, emote data generation).
+    /// What the completion was last computed for: buffer, word, query, emote data generation.
     /// Emote lists arrive asynchronously; a newer generation recomputes even with no key press.
-    completion_for: Option<(usize, String, u64)>,
+    completion_for: Option<(BufferId, Word, String, u64)>,
     /// Images being uploaded; each has a placeholder in its buffer's input.
     uploads: Vec<Upload>,
     upload_seq: u64,
@@ -675,6 +664,7 @@ impl Ui {
             self.chat.set_buffer(id, marker);
             self.input.set_text(&draft, None);
             self.shown_buffer = Some(id);
+            self.skip_completion();
             self.nicklist_for = None;
             self.nicklist.scroll = 0.0;
             self.update_title();
@@ -890,11 +880,11 @@ impl Ui {
         // Sidebar edge.
         p.line(self.sidebar_w - 0.5, 0.0, self.sidebar_w - 0.5, self.win_rect.h, th.border, 1.0);
 
-        // Emote completion, rising from the `:` in the input.
+        // Command or emote completion, rising from the start of the word in the input.
         if let Some(mut c) = self.completion.take() {
             let map = text::U16Map::new(self.input.text());
-            let (colon_x, _, _) = text::caret_pos(&layout, map.to_u16(c.colon as u32));
-            self.draw_completion(&p, &th, &mut c, inner.x + colon_x);
+            let (word_x, _, _) = text::caret_pos(&layout, map.to_u16(c.word.range.start as u32));
+            self.draw_completion(&p, &th, &mut c, inner.x + word_x);
             self.completion = Some(c);
         }
 
@@ -1999,7 +1989,7 @@ impl Ui {
         if self.overlay.is_some() {
             return self.overlay_key(v, ctrl, shift);
         }
-        if self.completion.is_some() && self.completion_key(v) {
+        if !ctrl && !alt && self.completion.is_some() && self.completion_key(v) {
             self.invalidate();
             return true;
         }
@@ -2035,6 +2025,8 @@ impl Ui {
                     });
                     if let Some(e) = entry {
                         self.input.set_text(&e, None);
+                        // Up and Down go on through the history.
+                        self.skip_completion();
                     }
                 }
             }
@@ -2274,15 +2266,15 @@ impl Ui {
             && self.overlay.is_none()
             && self.form.is_none()
         {
-            if let Some(i) = completion_row(c, x, y) {
+            if let Some(i) = c.row_at(x, y) {
                 self.pressed = Some(Pressed::Completion(i));
                 return;
             }
             if c.rect.contains(x, y) {
                 return;
             }
-            // A click anywhere else closes the list (until the next `:`).
-            self.completion_dismissed = Some(c.colon);
+            // A click anywhere else closes the list (until the next `/` or `:`).
+            self.completion_dismissed = Some(c.word.range.start);
             self.completion = None;
             self.invalidate();
         }
@@ -2445,7 +2437,7 @@ impl Ui {
 
     fn mouse_move(&mut self, x: f32, y: f32) {
         if let Some(c) = self.completion.as_mut()
-            && let Some(i) = completion_row(c, x, y)
+            && let Some(i) = c.row_at(x, y)
             && i != c.selected
         {
             c.selected = i;
@@ -2619,7 +2611,7 @@ impl Ui {
         self.invalidate();
     }
 
-    /// Whether a point is on the emote completion list, which covers part of the chat.
+    /// Whether a point is on the completion list, which covers part of the chat.
     fn over_completion(&self, x: f32, y: f32) -> bool {
         self.completion.as_ref().is_some_and(|c| c.rect.contains(x, y))
     }
@@ -2669,7 +2661,7 @@ impl Ui {
 
     /// The button-like control under a point, compared with the pressed one on release.
     fn pressed_at(&self, x: f32, y: f32) -> Option<Pressed> {
-        if let Some(i) = self.completion.as_ref().and_then(|c| completion_row(c, x, y)) {
+        if let Some(i) = self.completion.as_ref().and_then(|c| c.row_at(x, y)) {
             return Some(Pressed::Completion(i));
         }
         if let Some(o) = &self.overlay {
@@ -2811,8 +2803,7 @@ impl Ui {
         if let Some(c) = self.completion.as_mut()
             && c.rect.contains(x, y)
         {
-            let max = (c.items.len() as f32 * COMPLETION_ROW + 8.0 - c.rect.h).max(0.0);
-            c.scroll = (c.scroll - dy).clamp(0.0, max);
+            c.scroll_by(-dy);
             self.invalidate();
             return;
         }
@@ -3248,8 +3239,8 @@ impl Ui {
     }
 
     /// Scripted UI actions for automated checks (`scripts/send.ps1 "!click 500 640"`), in DIPs:
-    /// `!move x y`, `!click x y`, `!drag x0 y0 x1 y1`, `!key <vk>`, `!submit <text>` (types and presses Enter),
-    /// `!paste` (Ctrl+V), `!drop <file>` (drops a file on the chat).
+    /// `!move x y`, `!click x y`, `!drag x0 y0 x1 y1`, `!key <vk>`, `!type <text>`, `!submit <text>` (replaces the
+    /// input and presses Enter), `!paste` (Ctrl+V), `!drop <file>` (drops a file on the chat).
     fn automation(&mut self, cmd: &str) -> bool {
         let (verb, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
         let xy = || -> Option<(f32, f32)> {
@@ -3283,6 +3274,7 @@ impl Ui {
                     self.key_down(vk);
                 }
             }
+            "type" => arg.encode_utf16().for_each(|unit| self.char_input(unit)),
             "submit" => {
                 self.input.set_text(arg, None);
                 self.submit();
@@ -3532,7 +3524,7 @@ impl Ui {
                     return Some(LRESULT(0));
                 }
                 let handled = self.key_down(vk);
-                // Editing or moving the caret can open, narrow or close the emote list.
+                // Editing or moving the caret can open, narrow or close the completion list.
                 if self.form.is_none() && self.overlay.is_none() {
                     self.refresh_completion();
                 }
@@ -4105,31 +4097,25 @@ impl Ui {
     }
 }
 
-/// The completion row under a point.
-fn completion_row(c: &EmoteCompletion, x: f32, y: f32) -> Option<usize> {
-    let inner = c.rect.inset(0.0, 4.0);
-    if !inner.contains(x, y) {
-        return None;
-    }
-    let i = ((y - inner.y + c.scroll) / COMPLETION_ROW) as usize;
-    (i < c.items.len()).then_some(i)
-}
-
 impl Ui {
-    /// Opens, updates or closes the emote list for the `:word` before the caret (Twitch
-    /// channels only: a `:` at the start of a word followed by at least one letter or digit).
+    /// What a completion at the caret would be for.
+    fn completion_target(&self) -> Option<(BufferId, Word, String, u64)> {
+        let word = Word::at(self.input.text(), self.input.cursor)?;
+        let query = word.query(self.input.text()).to_owned();
+        let generation = match word.kind {
+            Kind::Command => 0,
+            Kind::Emote => self.app.emote_gen,
+        };
+        Some((self.app.active, word, query, generation))
+    }
+
+    /// Opens, updates or closes the list for the `/command` or `:emote` at the caret.
     fn refresh_completion(&mut self) {
-        if self.search.is_some() {
+        // After switching buffers the input still holds the other one's text until the next paint.
+        if self.search.is_some() || self.shown_buffer != Some(self.app.active) {
             return;
         }
-        let text = self.input.text();
-        let cursor = self.input.cursor.min(text.len());
-        let before = &text[..cursor];
-        let word = before.len()
-            - before.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').map(char::len_utf8).sum::<usize>();
-        let colon = word.checked_sub(1).filter(|&i| before.as_bytes()[i] == b':');
-        let opens_word = |i: usize| i == 0 || before[..i].chars().next_back().is_some_and(char::is_whitespace);
-        let Some(colon) = colon.filter(|&i| word < cursor && opens_word(i)) else {
+        let Some(target) = self.completion_target() else {
             if self.completion.is_some() {
                 self.invalidate();
             }
@@ -4138,133 +4124,158 @@ impl Ui {
             self.completion_for = None;
             return;
         };
-        if self.completion_dismissed == Some(colon) {
+        if self.completion_dismissed == Some(target.1.range.start) || self.completion_for.as_ref() == Some(&target) {
             return;
         }
-        let query = before[word..].to_owned();
-        let key = (colon, query.clone(), self.app.emote_gen);
-        if self.completion_for.as_ref() == Some(&key) {
-            return;
-        }
-        self.completion_for = Some(key);
-        // Keep the selection on the same emote when only the lists changed.
-        let keep = self
-            .completion
-            .as_ref()
-            .filter(|c| c.colon == colon && c.query == query)
-            .map(|c| (c.items.get(c.selected).map(|e| e.name.clone()), c.scroll));
-        let items = self.app.emote_completions(self.app.active, &query, 500);
-        let (selected, scroll) = match keep {
-            Some((Some(name), scroll)) => (items.iter().position(|e| e.name == name).unwrap_or(0), scroll),
-            _ => (0, 0.0),
+        let (buffer, word, query, _) = target.clone();
+        self.completion_for = Some(target);
+        let items = match word.kind {
+            Kind::Command => Items::Commands(self.app.command_completions(buffer, &query)),
+            Kind::Emote => Items::Emotes(self.app.emote_completions(buffer, &query, 500)),
         };
-        self.completion = (!items.is_empty()).then(|| EmoteCompletion {
-            colon,
-            query,
-            items,
-            selected,
-            scroll,
-            rect: Rect::default(),
-        });
+        let old = self.completion.take();
+        if !items.is_empty() {
+            let mut new = Completion::new(word, query, items);
+            // Keep the selection on the same emote when only the lists changed.
+            if let Some(old) = old.filter(|o| o.word == new.word && o.query == new.query) {
+                new.keep_selection(&old);
+            }
+            self.completion = Some(new);
+        }
         self.invalidate();
     }
 
-    /// Keys while the emote list is open; returns whether the key was used.
+    /// Keeps the list closed for text that was put into the input rather than typed, until it
+    /// is edited.
+    fn skip_completion(&mut self) {
+        self.completion = None;
+        self.completion_dismissed = None;
+        self.completion_for = self.completion_target();
+    }
+
+    /// Keys while the completion list is open; returns whether the key was used.
     fn completion_key(&mut self, v: VIRTUAL_KEY) -> bool {
         let Some(c) = self.completion.as_mut() else { return false };
         let n = c.items.len();
-        let page = ((c.rect.h / COMPLETION_ROW) as usize).max(1);
         match v {
-            VK_UP => c.selected = (c.selected + n - 1) % n,
-            VK_DOWN => c.selected = (c.selected + 1) % n,
-            VK_PRIOR => c.selected = c.selected.saturating_sub(page),
-            VK_NEXT => c.selected = (c.selected + page).min(n - 1),
-            VK_TAB | VK_RETURN => {
-                self.accept_completion(None);
-                return true;
-            }
+            VK_UP => c.select((c.selected + n - 1) % n),
+            VK_DOWN => c.select((c.selected + 1) % n),
+            VK_PRIOR => c.select(c.selected.saturating_sub(c.page())),
+            VK_NEXT => c.select((c.selected + c.page()).min(n - 1)),
+            // A command typed in full runs, unless another one was picked from the list.
+            VK_RETURN if c.word.kind == Kind::Command && !c.moved && self.app.is_command(&c.query) => return false,
+            VK_TAB | VK_RETURN => self.accept_completion(None),
             VK_ESCAPE => {
-                self.completion_dismissed = Some(c.colon);
+                self.completion_dismissed = Some(c.word.range.start);
                 self.completion = None;
-                return true;
             }
             _ => return false,
-        }
-        // Keep the selection in view.
-        let top = c.selected as f32 * COMPLETION_ROW;
-        let view = (c.rect.h - 8.0).max(COMPLETION_ROW);
-        if top < c.scroll {
-            c.scroll = top;
-        } else if top + COMPLETION_ROW > c.scroll + view {
-            c.scroll = top + COMPLETION_ROW - view;
         }
         true
     }
 
-    /// Replaces the `:word` with the chosen emote (the selected one, or row `index`).
+    /// Replaces the word with the chosen command or emote (the selected one, or row `index`).
     fn accept_completion(&mut self, index: Option<usize>) {
         let Some(c) = self.completion.take() else { return };
-        let Some(e) = c.items.get(index.unwrap_or(c.selected)) else { return };
-        let text = self.input.text().to_owned();
-        let cursor = self.input.cursor.min(text.len()).max(c.colon);
-        let rest = &text[cursor..];
-        let space = if rest.starts_with(' ') { "" } else { " " };
-        let new = format!("{}{}{space}{rest}", &text[..c.colon], e.name);
-        let caret = c.colon + e.name.len() + space.len().max(usize::from(rest.starts_with(' ')));
-        self.input.set_text(&new, Some(caret));
+        let Some(with) = c.items.insertion(index.unwrap_or(c.selected)) else { return };
+        let (text, caret) = c.word.replace(self.input.text(), &with);
+        self.input.set_text(&text, Some(caret));
         self.completion_dismissed = None;
         self.completion_for = None;
         self.typed();
         self.invalidate();
     }
 
-    /// Draws the emote list above the input, starting at `anchor_x`; at most as tall as the
+    /// Draws the completion list above the input, starting at `anchor_x`; at most as tall as the
     /// chat pane, scrolling when longer.
-    fn draw_completion(&self, p: &Painter, th: &Theme, c: &mut EmoteCompletion, anchor_x: f32) {
-        let f = &self.text.fonts;
-        let w = 320.0f32.min(self.chat.rect.w - 16.0);
+    fn draw_completion(&self, p: &Painter, th: &Theme, c: &mut Completion, anchor_x: f32) {
+        let max_w = match c.items {
+            Items::Commands(_) => 760.0f32,
+            Items::Emotes(_) => 320.0,
+        };
+        let chat = self.chat.rect;
+        let w = max_w.min(chat.w - 16.0);
         let bottom = self.input_rect.y - 6.0;
-        let max_h = (bottom - self.chat.rect.y).max(COMPLETION_ROW + 8.0);
-        let h = (c.items.len() as f32 * COMPLETION_ROW + 8.0).min(max_h);
-        let x = anchor_x.clamp(self.chat.rect.x + 8.0, (self.chat.rect.right() - w - 8.0).max(self.chat.rect.x + 8.0));
-        let r = Rect::new(x, bottom - h, w, h);
-        c.rect = r;
-        c.scroll = c.scroll.clamp(0.0, (c.items.len() as f32 * COMPLETION_ROW + 8.0 - h).max(0.0));
+        let x = anchor_x.clamp(chat.x + 8.0, (chat.right() - w - 8.0).max(chat.x + 8.0));
+        c.place(x, bottom, w, bottom - chat.y);
+        let r = c.rect;
         p.fill_round(Rect::new(r.x, r.y + 3.0, r.w, r.h), 8.0, with_alpha(crate::gfx::hex(0), 0.25));
         p.fill_round(r, 8.0, th.panel_bg);
         p.stroke_round(r, 8.0, th.border, 1.0);
-        let inner = r.inset(4.0, 4.0);
+        let inner = r.inset(completion::PADDING, completion::PADDING);
         p.clip(inner);
-        let first = (c.scroll / COMPLETION_ROW) as usize;
-        let visible = (inner.h / COMPLETION_ROW) as usize + 2;
-        for (i, e) in c.items.iter().enumerate().skip(first).take(visible) {
-            let row = Rect::new(inner.x, inner.y + i as f32 * COMPLETION_ROW - c.scroll, inner.w, COMPLETION_ROW);
+        if let Items::Commands(commands) = &c.items
+            && c.usage_w.is_none()
+        {
+            let width = |c| {
+                let (_, params, params_x) = self.command_usage(c, 10_000.0);
+                params_x + text::metrics(&params).width
+            };
+            c.usage_w = Some(commands.iter().map(width).fold(0.0, f32::max));
+        }
+        let row_h = c.row_height();
+        let first = (c.scroll / row_h) as usize;
+        let visible = (inner.h / row_h) as usize + 2;
+        for i in first..(first + visible).min(c.items.len()) {
+            let row = Rect::new(inner.x, inner.y + i as f32 * row_h - c.scroll, inner.w, row_h);
             if i == c.selected {
                 p.fill_round(row, 5.0, with_alpha(th.accent, 0.18));
             }
-            // The emote itself (loaded like inline emotes), at most twice as wide as tall.
-            let size = self.images.borrow_mut().size(&e.url, false);
-            if let Some((iw, ih)) = size
-                && let Some(bmp) = self.images.borrow().bitmap(&e.url)
-            {
-                let eh = 24.0f32;
-                let ew = (eh * iw as f32 / ih.max(1) as f32).min(eh * 2.0);
-                p.bitmap(&bmp.cast().unwrap(), Rect::new(row.x + 8.0, row.y + (row.h - eh) / 2.0, ew, eh), 1.0);
+            match &c.items {
+                Items::Commands(commands) => self.draw_command_row(p, th, &commands[i], row, c.usage_w.unwrap_or(0.0)),
+                Items::Emotes(emotes) => self.draw_emote_row(p, th, &emotes[i], row),
             }
-            let label = self.text.layout(&e.label(), &f.ui_small, 120.0, 20.0);
-            let lw = text::metrics(&label).width;
-            p.text(&label, row.right() - lw - 10.0, row.y + (row.h - 14.0) / 2.0, th.text_dim);
-            let name = self.text.layout(&e.name, &f.ui, (row.w - 70.0 - lw - 16.0).max(10.0), 20.0);
-            p.text(&name, row.x + 62.0, row.y + (row.h - 17.0) / 2.0, th.text);
         }
         p.unclip();
         // Scrollbar when the list is longer than the space.
-        let content = c.items.len() as f32 * COMPLETION_ROW;
+        let content = c.content_height();
         if content > inner.h {
             let th_h = (inner.h * inner.h / content).max(20.0);
             let ty = inner.y + (inner.h - th_h) * (c.scroll / (content - inner.h).max(1.0));
             p.fill_round(Rect::new(r.right() - 7.0, ty, 4.0, th_h), 2.0, th.scrollbar);
         }
+    }
+
+    /// The name and the parameters of a command, laid out apart as they differ in color, and
+    /// where the parameters start.
+    fn command_usage(&self, c: &CommandEntry, max_w: f32) -> (IDWriteTextLayout, IDWriteTextLayout, f32) {
+        let font = &self.text.fonts.ui;
+        let name = self.text.layout(&format!("/{}", c.name), font, max_w, 20.0);
+        let params_x = text::metrics(&name).width + 5.0;
+        let params = self.text.layout(&c.params, font, max_w - params_x, 20.0);
+        (name, params, params_x)
+    }
+
+    /// One command: what to type on the left, in a column `usage_w` wide, and what it does.
+    fn draw_command_row(&self, p: &Painter, th: &Theme, c: &CommandEntry, row: Rect, usage_w: f32) {
+        let x = row.x + 10.0;
+        let w = row.w - 26.0;
+        let y = row.y + (row.h - 17.0) / 2.0;
+        let (name, params, params_x) = self.command_usage(c, w * 0.7);
+        p.text(&name, x, y, th.text);
+        p.text(&params, x + params_x, y, th.accent);
+        // A few commands take more than fits the column; only their own explanation moves.
+        let help_x = usage_w.min(w * 0.36).max(params_x + text::metrics(&params).width) + 18.0;
+        let help = self.text.layout(&c.help, &self.text.fonts.ui, w - help_x, 20.0);
+        p.text(&help, x + help_x, y, th.text_dim);
+    }
+
+    fn draw_emote_row(&self, p: &Painter, th: &Theme, e: &EmoteEntry, row: Rect) {
+        let f = &self.text.fonts;
+        // The emote itself (loaded like inline emotes), at most twice as wide as tall.
+        let size = self.images.borrow_mut().size(&e.url, false);
+        if let Some((iw, ih)) = size
+            && let Some(bmp) = self.images.borrow().bitmap(&e.url)
+        {
+            let eh = 24.0f32;
+            let ew = (eh * iw as f32 / ih.max(1) as f32).min(eh * 2.0);
+            p.bitmap(&bmp.cast().unwrap(), Rect::new(row.x + 8.0, row.y + (row.h - eh) / 2.0, ew, eh), 1.0);
+        }
+        let label = self.text.layout(&e.label(), &f.ui_small, 120.0, 20.0);
+        let lw = text::metrics(&label).width;
+        p.text(&label, row.right() - lw - 10.0, row.y + (row.h - 14.0) / 2.0, th.text_dim);
+        let name = self.text.layout(&e.name, &f.ui, (row.w - 70.0 - lw - 16.0).max(10.0), 20.0);
+        p.text(&name, row.x + 62.0, row.y + (row.h - 17.0) / 2.0, th.text);
     }
 }
 

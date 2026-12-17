@@ -3,6 +3,7 @@
 pub mod anim;
 pub mod autostart;
 pub mod chat;
+pub mod completion;
 pub mod editor;
 pub mod gfx;
 pub mod lists;

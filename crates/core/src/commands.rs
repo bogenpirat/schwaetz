@@ -9,82 +9,117 @@ use schwaetz_net::NetworkId;
 use schwaetz_proto::{Message, Tags, ctcp, mask};
 use std::ops::Range;
 
+/// Where a command does something, so only commands that fit a buffer are suggested there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Anywhere,
+    /// Any buffer of a network.
+    Network,
+    /// Channels and queries.
+    Chat,
+    Channel,
+    /// Any buffer of a network other than Twitch, whose chat lacks most IRC commands.
+    Irc,
+    IrcChat,
+    IrcChannel,
+    Twitch,
+    Znc,
+}
+
 pub struct CommandInfo {
+    pub scope: Scope,
     pub name: &'static str,
     pub usage: &'static str,
     pub help: &'static str,
 }
 
+/// One suggestion for a `/command` being typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandEntry {
+    /// Without the slash.
+    pub name: String,
+    /// The parameters it takes, e.g. `<nick> [reason]`.
+    pub params: String,
+    pub help: String,
+}
+
+/// Other names [`App::command`] accepts for commands in [`COMMANDS`].
+const SYNONYMS: &[&str] = &[
+    "action", "b", "exit", "goto", "j", "k", "kb", "leave", "networks", "options", "prefs", "privmsg", "q", "rejoin",
+    "wc", "wi", "who",
+];
+
 macro_rules! cmds {
-    ($($name:literal, $usage:literal, $help:literal;)*) => {
-        pub const COMMANDS: &[CommandInfo] = &[$(CommandInfo { name: $name, usage: $usage, help: $help }),*];
+    ($($scope:ident, $name:literal, $usage:literal, $help:literal;)*) => {
+        pub const COMMANDS: &[CommandInfo] =
+            &[$(CommandInfo { scope: Scope::$scope, name: $name, usage: $usage, help: $help }),*];
     };
 }
 
 cmds! {
-    "alias", "/alias [name [expansion]]", "Define an alias; $1..$9, $1- (rest), $nick, $channel, $network expand. Without arguments, list aliases.";
-    "away", "/away [message]", "Mark yourself away (remembered across reconnects). Without a message, same as /back.";
-    "back", "/back", "Clear away status.";
-    "ban", "/ban <nick|mask>", "Ban a user from the current channel.";
-    "buffer", "/buffer <name|number>", "Switch to a buffer by (partial) name or sidebar position.";
-    "clear", "/clear", "Clear the current buffer.";
-    "close", "/close", "Close the current buffer (parts channels).";
-    "connect", "/connect <network|host[:[+]port]> [nick]", "Connect to a configured network or an ad-hoc server.";
-    "ctcp", "/ctcp <target> <command> [args]", "Send a CTCP request.";
-    "cycle", "/cycle [reason]", "Part and rejoin the current channel.";
-    "dehop", "/dehop <nicks…>", "Remove half-operator status.";
-    "deop", "/deop <nicks…>", "Remove operator status.";
-    "devoice", "/devoice <nicks…>", "Remove voice.";
-    "disconnect", "/disconnect [message]", "Disconnect from the current network and stop reconnecting.";
-    "echo", "/echo <text>", "Print text locally.";
-    "help", "/help [command]", "Show help.";
-    "highlight", "/highlight [add|del <word>]", "Manage highlight words.";
-    "history", "/history [count]", "Fetch recent history from the server (CHATHISTORY).";
-    "hop", "/hop <nicks…>", "Give half-operator status.";
-    "ignore", "/ignore [mask [types…]]", "Ignore a user (types: msg notice action ctcp invite join part quit nick all). Without arguments, list ignores.";
-    "invite", "/invite <nick> [#channel]", "Invite a user.";
-    "join", "/join <#channel[,#other]> [keys]", "Join channels.";
-    "kick", "/kick <nick> [reason]", "Kick a user from the current channel.";
-    "kickban", "/kickban <nick> [reason]", "Ban and kick a user.";
-    "lastlog", "/lastlog <text>", "Show lines of the current buffer containing text.";
-    "list", "/list [filter]", "Open the channel list.";
-    "me", "/me <action>", "Send an action.";
-    "mode", "/mode [target] <modes> [args]", "Change channel or user modes.";
-    "monitor", "/monitor [+nick|-nick|list|clear]", "Get notified when users come online.";
-    "msg", "/msg <target> <text>", "Send a private message.";
-    "names", "/names [#channel]", "List users in a channel.";
-    "nick", "/nick <nick>", "Change your nickname.";
-    "network", "/network [list|add|edit [name]]", "Add or edit networks in a dialog.";
-    "notice", "/notice <target> <text>", "Send a notice.";
-    "notify", "/notify [all|default|highlights|mute]", "Set the notification level for the current buffer.";
-    "op", "/op <nicks…>", "Give operator status.";
-    "part", "/part [#channel] [reason]", "Leave a channel.";
-    "ping", "/ping <nick>", "Measure round-trip time to a user (CTCP PING).";
-    "query", "/query <nick> [text]", "Open a private conversation.";
-    "quit", "/quit [message]", "Disconnect from all networks and exit.";
-    "quote", "/quote <raw line>", "Send a raw line to the server.";
-    "raw", "/raw <raw line>", "Send a raw line to the server.";
-    "rawlog", "/rawlog", "Toggle a per-network buffer showing raw protocol traffic (passwords masked).";
-    "reconnect", "/reconnect", "Reconnect to the current network now.";
-    "reload", "/reload", "Reload scripts.";
-    "reloademotes", "/reloademotes", "Load the current Twitch channel's emotes and the global and personal ones again (Twitch, 7TV, FFZ, BTTV).";
-    "say", "/say <text>", "Send text as a message (even if it starts with /).";
-    "secret", "/secret <network> <sasl|pass|twitch|twitch-api> <value>", "Store a password or token in Windows Credential Manager (never in config.toml).";
-    "twitch", "/twitch login|logout|cancel|status", "Sign in with Twitch for live status (on a Twitch network).";
-    "search", "/search [-n] <text>", "Search the message history (all networks, or -n for the current one).";
-    "server", "/server <host[:[+]port]>", "Connect to a server.";
-    "set", "/set [key [value]]", "Show or change a setting, e.g. /set appearance.font_size 14.";
-    "settings", "/settings", "Open the settings dialog (Ctrl+,).";
-    "setname", "/setname <realname>", "Change your real name (IRCv3 setname).";
-    "topic", "/topic [#channel] [text]", "Show or set the topic.";
-    "unalias", "/unalias <name>", "Remove an alias.";
-    "unban", "/unban <mask>", "Remove a ban.";
-    "unignore", "/unignore <mask>", "Remove an ignore.";
-    "version", "/version [nick]", "Request a user's client version (or the server's).";
-    "voice", "/voice <nicks…>", "Give voice.";
-    "whois", "/whois <nick>", "Show information about a user.";
-    "whowas", "/whowas <nick>", "Show information about a user who left.";
-    "znc", "/znc <command>", "Send a command to ZNC's *status (e.g. /znc ListNetworks). /znc import offers to add your other ZNC networks.";
+    Anywhere, "alias", "/alias [name [expansion]]", "Define an alias; $1..$9, $1- (rest), $nick, $channel, $network expand. Without arguments, list aliases.";
+    Irc, "away", "/away [message]", "Mark yourself away (remembered across reconnects). Without a message, same as /back.";
+    Irc, "back", "/back", "Clear away status.";
+    IrcChannel, "ban", "/ban <nick|mask>", "Ban a user from the current channel.";
+    Anywhere, "buffer", "/buffer <name|number>", "Switch to a buffer by (partial) name or sidebar position.";
+    Anywhere, "clear", "/clear", "Clear the current buffer.";
+    Anywhere, "close", "/close", "Close the current buffer (parts channels).";
+    Anywhere, "connect", "/connect <network|host[:[+]port]> [nick]", "Connect to a configured network or an ad-hoc server.";
+    Irc, "ctcp", "/ctcp <target> <command> [args]", "Send a CTCP request.";
+    Channel, "cycle", "/cycle [reason]", "Part and rejoin the current channel.";
+    IrcChannel, "dehop", "/dehop <nicks…>", "Remove half-operator status.";
+    IrcChannel, "deop", "/deop <nicks…>", "Remove operator status.";
+    IrcChannel, "devoice", "/devoice <nicks…>", "Remove voice.";
+    Network, "disconnect", "/disconnect [message]", "Disconnect from the current network and stop reconnecting.";
+    Anywhere, "echo", "/echo <text>", "Print text locally.";
+    Anywhere, "help", "/help [command]", "Show help.";
+    Anywhere, "highlight", "/highlight [add|del <word>]", "Manage highlight words.";
+    IrcChat, "history", "/history [count]", "Fetch recent history from the server (CHATHISTORY).";
+    IrcChannel, "hop", "/hop <nicks…>", "Give half-operator status.";
+    Anywhere, "ignore", "/ignore [mask [types…]]", "Ignore a user (types: msg notice action ctcp invite join part quit nick all). Without arguments, list ignores.";
+    Irc, "invite", "/invite <nick> [#channel]", "Invite a user.";
+    Network, "join", "/join <#channel[,#other]> [keys]", "Join channels.";
+    IrcChannel, "kick", "/kick <nick> [reason]", "Kick a user from the current channel.";
+    IrcChannel, "kickban", "/kickban <nick> [reason]", "Ban and kick a user.";
+    Anywhere, "lastlog", "/lastlog <text>", "Show lines of the current buffer containing text.";
+    Irc, "list", "/list [filter]", "Open the channel list.";
+    Chat, "me", "/me <action>", "Send an action.";
+    Irc, "mode", "/mode [target] <modes> [args]", "Change channel or user modes.";
+    Irc, "monitor", "/monitor [+nick|-nick|list|clear]", "Get notified when users come online.";
+    Irc, "msg", "/msg <target> <text>", "Send a private message.";
+    Irc, "names", "/names [#channel]", "List users in a channel.";
+    Irc, "nick", "/nick <nick>", "Change your nickname.";
+    Anywhere, "network", "/network [list|add|edit [name]]", "Add or edit networks in a dialog.";
+    Irc, "notice", "/notice <target> <text>", "Send a notice.";
+    Anywhere, "notify", "/notify [all|default|highlights|mute]", "Set the notification level for the current buffer.";
+    IrcChannel, "op", "/op <nicks…>", "Give operator status.";
+    Network, "part", "/part [#channel] [reason]", "Leave a channel.";
+    Irc, "ping", "/ping <nick>", "Measure round-trip time to a user (CTCP PING).";
+    Irc, "query", "/query <nick> [text]", "Open a private conversation.";
+    Anywhere, "quit", "/quit [message]", "Disconnect from all networks and exit.";
+    Network, "quote", "/quote <raw line>", "Send a raw line to the server.";
+    Network, "raw", "/raw <raw line>", "Send a raw line to the server.";
+    Anywhere, "rawlog", "/rawlog", "Toggle a per-network buffer showing raw protocol traffic (passwords masked).";
+    Network, "reconnect", "/reconnect", "Reconnect to the current network now.";
+    Anywhere, "reload", "/reload", "Reload scripts.";
+    Twitch, "reloademotes", "/reloademotes", "Load the current Twitch channel's emotes and the global and personal ones again (Twitch, 7TV, FFZ, BTTV).";
+    Chat, "say", "/say <text>", "Send text as a message (even if it starts with /).";
+    Anywhere, "secret", "/secret <network> <sasl|pass|twitch|twitch-api> <value>", "Store a password or token in Windows Credential Manager (never in config.toml).";
+    Twitch, "twitch", "/twitch login|logout|cancel|status", "Sign in with Twitch for live status (on a Twitch network).";
+    Anywhere, "search", "/search [-n] <text>", "Search the message history (all networks, or -n for the current one).";
+    Anywhere, "server", "/server <host[:[+]port]>", "Connect to a server.";
+    Anywhere, "set", "/set [key [value]]", "Show or change a setting, e.g. /set appearance.font_size 14.";
+    Anywhere, "settings", "/settings", "Open the settings dialog (Ctrl+,).";
+    Irc, "setname", "/setname <realname>", "Change your real name (IRCv3 setname).";
+    Irc, "topic", "/topic [#channel] [text]", "Show or set the topic.";
+    Anywhere, "unalias", "/unalias <name>", "Remove an alias.";
+    IrcChannel, "unban", "/unban <mask>", "Remove a ban.";
+    Anywhere, "unignore", "/unignore <mask>", "Remove an ignore.";
+    Irc, "version", "/version [nick]", "Request a user's client version (or the server's).";
+    IrcChannel, "voice", "/voice <nicks…>", "Give voice.";
+    Irc, "whois", "/whois <nick>", "Show information about a user.";
+    Irc, "whowas", "/whowas <nick>", "Show information about a user who left.";
+    Znc, "znc", "/znc <command>", "Send a command to ZNC's *status (e.g. /znc ListNetworks). /znc import offers to add your other ZNC networks.";
 }
 
 impl App {
@@ -298,6 +333,59 @@ impl App {
         commands.dedup();
         let c = Candidates { nicks: &nicks, channels: &channels, commands: &commands, at_mentions };
         self.completer.complete(input, cursor, &c, backwards)
+    }
+
+    /// The commands usable in a buffer whose name contains `query`: those starting with it first,
+    /// then by name. Aliases and script commands are usable everywhere.
+    pub fn command_completions(&self, buffer: BufferId, query: &str) -> Vec<CommandEntry> {
+        let query = query.to_lowercase();
+        // As when running them, a script's command hides an alias, which hides a built-in one.
+        let mut found = std::collections::BTreeMap::new();
+        for c in COMMANDS.iter().filter(|c| self.in_scope(buffer, c.scope)) {
+            let params = c.usage.trim_start_matches('/').strip_prefix(c.name).unwrap_or("").trim_start();
+            found.insert(c.name.to_owned(), (params.to_owned(), c.help.to_owned()));
+        }
+        for (name, expansion) in &self.config.aliases {
+            found.insert(name.clone(), (String::new(), format!("Alias for {expansion}")));
+        }
+        for (name, help) in &self.extra_commands {
+            found.insert(name.clone(), (String::new(), help.clone()));
+        }
+        let mut entries: Vec<CommandEntry> = found
+            .into_iter()
+            .filter(|(name, _)| name.contains(&query))
+            .map(|(name, (params, help))| CommandEntry { name, params, help })
+            .collect();
+        entries.sort_by_key(|e| !e.name.starts_with(&query));
+        entries
+    }
+
+    /// Whether `name` is the full name of a command (other commands go to the server as they are).
+    pub fn is_command(&self, name: &str) -> bool {
+        let name = name.to_lowercase();
+        COMMANDS.iter().any(|c| c.name == name)
+            || SYNONYMS.contains(&name.as_str())
+            || self.config.aliases.contains_key(&name)
+            || self.extra_commands.iter().any(|(n, _)| *n == name)
+    }
+
+    fn in_scope(&self, buffer: BufferId, scope: Scope) -> bool {
+        let Some(b) = self.buffer(buffer) else { return false };
+        let network = self.network_of(buffer).map(|n| n.cfg.kind);
+        let irc = network.is_some_and(|k| k != NetworkKind::Twitch);
+        let channel = b.kind == BufferKind::Channel;
+        let chat = channel || b.kind == BufferKind::Query;
+        match scope {
+            Scope::Anywhere => true,
+            Scope::Network => network.is_some(),
+            Scope::Chat => chat,
+            Scope::Channel => channel,
+            Scope::Irc => irc,
+            Scope::IrcChat => irc && chat,
+            Scope::IrcChannel => irc && channel,
+            Scope::Twitch => network == Some(NetworkKind::Twitch),
+            Scope::Znc => network == Some(NetworkKind::Znc),
+        }
     }
 
     fn net_of(&self, buffer: BufferId) -> Option<NetworkId> {

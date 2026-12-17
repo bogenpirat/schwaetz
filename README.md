@@ -51,7 +51,7 @@ Modern IRCv3, bouncers and Twitch, in one small executable.</p>
 [Download the latest release](https://github.com/bogenpirat/schwaetz/releases/latest), extract it
 and run `schwaetz.exe`. It starts with Libera.Chat configured: right-click it in the sidebar and
 choose **Connect**. The **⚙** button at the bottom of the sidebar adds networks and opens the
-settings, and `/help` lists all commands.
+settings. Type `/` to see the commands you can use in the current chat, with their parameters.
 
 ## Building
 

@@ -1761,3 +1761,64 @@ fn input_split_messages_are_the_messages_sent() {
         }
     }
 }
+
+#[test]
+fn command_suggestions_fit_the_buffer_and_match_anywhere_in_the_name() {
+    let names = |h: &Harness, b, query: &str| -> Vec<String> {
+        h.app.command_completions(b, query).into_iter().map(|e| e.name).collect()
+    };
+    let has = |h: &Harness, b, name: &str| h.app.command_completions(b, "").iter().any(|e| e.name == name);
+    let mut irc = Harness::new(NetworkKind::Irc, &[]);
+    irc.register();
+    irc.lines(&[":me!u@h JOIN #c", ":irc.test 366 me #c :End"]);
+    let (status, server, chan) = (irc.app.status_buffer, irc.app.networks[&irc.net].server_buffer, irc.buffer("#c"));
+
+    // Names starting with the query come first.
+    assert_eq!(names(&irc, chan, "op"), ["op", "dehop", "deop", "hop", "topic"]);
+    assert_eq!(names(&irc, chan, "JOI"), ["join"]);
+    assert!(names(&irc, chan, "nosuch").is_empty());
+    let kick = &irc.app.command_completions(chan, "kick")[0];
+    assert_eq!((kick.name.as_str(), kick.params.as_str()), ("kick", "<nick> [reason]"));
+    assert_eq!(kick.help, "Kick a user from the current channel.");
+
+    // Channel, network and global commands.
+    assert!(has(&irc, chan, "kick") && has(&irc, chan, "join") && has(&irc, chan, "settings"));
+    assert!(!has(&irc, server, "kick") && has(&irc, server, "join") && has(&irc, server, "settings"));
+    assert!(!has(&irc, status, "kick") && !has(&irc, status, "join") && has(&irc, status, "settings"));
+    assert!(!has(&irc, chan, "twitch") && !has(&irc, chan, "znc"));
+
+    let mut tw = Harness::new(NetworkKind::Twitch, &[]);
+    tw.connect();
+    tw.lines(&[":tmi.twitch.tv 001 me :hi", ":tmi.twitch.tv 376 me :>", ":me!me@me.tmi.twitch.tv JOIN #xqc"]);
+    let chan = tw.buffer("#xqc");
+    assert!(has(&tw, chan, "reloademotes") && has(&tw, chan, "me") && has(&tw, chan, "part"));
+    assert!(!has(&tw, chan, "kick") && !has(&tw, chan, "whois"));
+
+    // Aliases and script commands; a script's command hides a built-in one.
+    irc.app.config.aliases.insert("hi".into(), "/say hello".into());
+    irc.app.extra_commands = vec![("clear".into(), "Clears more.".into())];
+    assert_eq!(irc.app.command_completions(status, "hi")[0].help, "Alias for /say hello");
+    assert_eq!(irc.app.command_completions(status, "clear")[0].help, "Clears more.");
+}
+
+#[test]
+fn known_command_names_are_commands() {
+    let mut h = Harness::new(NetworkKind::Irc, &[]);
+    h.app.config.aliases.insert("hi".into(), "/say hello".into());
+    for name in ["clear", "CLEAR", "j", "hi"] {
+        assert!(h.app.is_command(name), "{name}");
+    }
+    for name in ["", "clea", "knock"] {
+        assert!(!h.app.is_command(name), "{name}");
+    }
+    let status = h.app.status_buffer;
+    for name in ["action", "b", "exit", "goto", "j", "k", "kb", "leave", "networks", "options", "prefs", "privmsg"]
+        .into_iter()
+        .chain(["q", "rejoin", "wc", "wi", "who"])
+    {
+        assert!(h.app.is_command(name), "{name}");
+        h.app.input(status, &format!("/{name}"));
+        let unknown = h.app.buffer(status).is_some_and(|b| b.lines.iter().any(|l| l.text.starts_with("Unknown")));
+        assert!(!unknown, "/{name}");
+    }
+}
