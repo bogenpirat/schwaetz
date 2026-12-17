@@ -4186,18 +4186,18 @@ impl Ui {
         self.invalidate();
     }
 
-    /// Draws the completion list above the input, starting at `anchor_x`; at most as tall as the
-    /// chat pane, scrolling when longer.
+    /// Draws the completion list above the input, its rows' content starting under `anchor_x` as
+    /// far as the input's edges allow; at most as tall as the chat pane, scrolling when longer.
     fn draw_completion(&self, p: &Painter, th: &Theme, c: &mut Completion, anchor_x: f32) {
         let max_w = match c.items {
             Items::Commands(_) => 760.0f32,
             Items::Emotes(_) => 320.0,
         };
-        let chat = self.chat.rect;
-        let w = max_w.min(chat.w - 16.0);
-        let bottom = self.input_rect.y - 6.0;
-        let x = anchor_x.clamp(chat.x + 8.0, (chat.right() - w - 8.0).max(chat.x + 8.0));
-        c.place(x, bottom, w, bottom - chat.y);
+        let input = self.input_rect;
+        let w = max_w.min(input.w);
+        let bottom = input.y - 6.0;
+        let x = (anchor_x - c.content_x()).clamp(input.x, (input.right() - w).max(input.x));
+        c.place(x, bottom, w, bottom - self.chat.rect.y);
         let r = c.rect;
         p.fill_round(Rect::new(r.x, r.y + 3.0, r.w, r.h), 8.0, with_alpha(crate::gfx::hex(0), 0.25));
         p.fill_round(r, 8.0, th.panel_bg);
@@ -4248,7 +4248,7 @@ impl Ui {
 
     /// One command: what to type on the left, in a column `usage_w` wide, and what it does.
     fn draw_command_row(&self, p: &Painter, th: &Theme, c: &CommandEntry, row: Rect, usage_w: f32) {
-        let x = row.x + 10.0;
+        let x = row.x + completion::COMMAND_INSET;
         let w = row.w - 26.0;
         let y = row.y + (row.h - 17.0) / 2.0;
         let (name, params, params_x) = self.command_usage(c, w * 0.7);
@@ -4269,7 +4269,11 @@ impl Ui {
         {
             let eh = 24.0f32;
             let ew = (eh * iw as f32 / ih.max(1) as f32).min(eh * 2.0);
-            p.bitmap(&bmp.cast().unwrap(), Rect::new(row.x + 8.0, row.y + (row.h - eh) / 2.0, ew, eh), 1.0);
+            p.bitmap(
+                &bmp.cast().unwrap(),
+                Rect::new(row.x + completion::EMOTE_INSET, row.y + (row.h - eh) / 2.0, ew, eh),
+                1.0,
+            );
         }
         let label = self.text.layout(&e.label(), &f.ui_small, 120.0, 20.0);
         let lw = text::metrics(&label).width;

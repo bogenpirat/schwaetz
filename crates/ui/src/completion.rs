@@ -8,6 +8,10 @@ use std::ops::Range;
 
 /// Space between the list's border and its rows.
 pub const PADDING: f32 = 4.0;
+/// Where a command row's text starts in the row.
+pub const COMMAND_INSET: f32 = 10.0;
+/// Where an emote row's picture starts in the row.
+pub const EMOTE_INSET: f32 = 8.0;
 /// Most command rows shown at once (a lone `/` lists every command).
 const MAX_COMMAND_ROWS: f32 = 10.0;
 
@@ -127,6 +131,15 @@ impl Completion {
             Items::Commands(_) => 26.0,
             Items::Emotes(_) => 32.0,
         }
+    }
+
+    /// How far right of the list's edge its rows' content starts.
+    pub fn content_x(&self) -> f32 {
+        PADDING
+            + match self.items {
+                Items::Commands(_) => COMMAND_INSET,
+                Items::Emotes(_) => EMOTE_INSET,
+            }
     }
 
     pub fn content_height(&self) -> f32 {
