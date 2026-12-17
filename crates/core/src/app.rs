@@ -2989,6 +2989,19 @@ pub(crate) struct ConnEmotes {
     failed_rounds: u32,
     /// When to run all jobs again (0: nothing was fetched yet).
     refresh_at: i64,
+    /// The `/reloademotes` under way.
+    reload: Option<EmoteReload>,
+}
+
+/// A reload of emotes the user asked for, until all of its requests are answered.
+struct EmoteReload {
+    /// Where to report the outcome.
+    buffer: BufferId,
+    /// Requests not answered yet.
+    pending: usize,
+    /// Emotes loaded per source, in the order of the report.
+    loaded: Vec<(&'static str, usize)>,
+    failed: Vec<Job>,
 }
 
 impl ConnEmotes {
@@ -3011,21 +3024,25 @@ impl App {
     /// if it is being looked at, its follower emotes. Twitch emotes need an API token, the user's
     /// personal ones their id (from GLOBALUSERSTATE).
     pub fn request_emotes(&mut self, buffer: BufferId) {
-        let Some(b) = self.buffer(buffer) else { return };
-        let Some(net) = b.network else { return };
-        let room = b.room_id.clone().filter(|_| b.kind == BufferKind::Channel);
-        let looked_at = buffer == self.active;
-        if !self.networks.get(&net).is_some_and(|n| n.is_twitch() && n.conn == ConnState::Ready) {
-            return;
-        }
-        let token = self.api_token(net).map(|(t, _)| t);
+        let Some((net, mut jobs)) = self.emote_jobs(buffer, buffer == self.active) else { return };
         let n = self.networks.get_mut(&net).unwrap();
+        jobs.retain(|j| n.emotes.started.insert(j.clone()));
+        self.fetch_emote_jobs(net, jobs, false);
+    }
+
+    /// The emote lists for a buffer of a connected Twitch network: the network-wide ones and, for
+    /// a channel, its own (its follower emotes only if `follower`).
+    fn emote_jobs(&self, buffer: BufferId, follower: bool) -> Option<(NetworkId, Vec<Job>)> {
+        let b = self.buffer(buffer)?;
+        let net = b.network?;
+        let room = b.room_id.clone().filter(|_| b.kind == BufferKind::Channel);
+        let n = self.networks.get(&net).filter(|n| n.is_twitch() && n.conn == ConnState::Ready)?;
         let user_id = n.twitch_self.as_ref().and_then(|t| t.value("user-id")).filter(|id| !id.is_empty());
         let user_id = user_id.map(str::to_owned);
         let mut jobs = Vec::new();
-        if token.is_some() {
+        if self.api_token(net).is_some() {
             jobs.push(Job::TwitchUser);
-            if let Some(room_id) = room.clone().filter(|_| looked_at) {
+            if let Some(room_id) = room.clone().filter(|_| follower) {
                 jobs.push(Job::TwitchFollower { room_id });
             }
         }
@@ -3036,28 +3053,74 @@ impl App {
                 jobs.extend(user_id.clone().map(|user_id| Job::ProviderPersonal { provider, user_id }));
             }
         }
-        jobs.retain(|j| n.emotes.started.insert(j.clone()));
-        self.fetch_emote_jobs(net, jobs);
+        Some((net, jobs))
     }
 
-    /// Starts fetching these lists.
-    fn fetch_emote_jobs(&mut self, net: NetworkId, jobs: Vec<Job>) {
+    /// `/reloademotes`: fetches the emote lists for a buffer again now, and reports the outcome
+    /// there once all are in.
+    pub(crate) fn reload_emotes(&mut self, buffer: BufferId) {
+        let Some(n) = self.network_of(buffer).filter(|n| n.is_twitch()) else {
+            return self.status(buffer, LineKind::Error, "/reloademotes works on Twitch networks.");
+        };
+        if n.emotes.reload.is_some() {
+            return self.status(buffer, LineKind::Status, "The emotes are already being reloaded.");
+        }
+        let Some((net, jobs)) = self.emote_jobs(buffer, true) else {
+            return self.status(buffer, LineKind::Error, "Not connected.");
+        };
         if jobs.is_empty() {
-            return;
+            let text = "No emotes to load: 7TV, FrankerFaceZ and BetterTTV are switched off in the network \
+                        settings, and Twitch's need a sign-in (/twitch login).";
+            return self.status(buffer, LineKind::Error, text);
+        }
+        let room = self.buffer(buffer).filter(|b| b.kind == BufferKind::Channel && b.room_id.is_some());
+        let what = room.map_or_else(|| "global and personal emotes".to_owned(), |b| format!("emotes for {}", b.name));
+        self.status(buffer, LineKind::Status, format!("Reloading the {what}…"));
+        let n = self.networks.get_mut(&net).unwrap();
+        n.emotes.started.extend(jobs.iter().cloned());
+        n.emotes.failed.retain(|j| !jobs.contains(j));
+        let pending = self.fetch_emote_jobs(net, jobs, true);
+        let n = self.networks.get_mut(&net).unwrap();
+        n.emotes.reload = Some(EmoteReload { buffer, pending, loaded: Vec::new(), failed: Vec::new() });
+    }
+
+    /// Reports a finished `/reloademotes`.
+    fn report_emote_reload(&mut self, r: EmoteReload) {
+        // Twitch's list comes last, as it takes longest, but is named first.
+        let mut loaded = r.loaded;
+        loaded.sort_by_key(|(source, _)| *source != "Twitch");
+        if !loaded.is_empty() {
+            let counts: Vec<String> = loaded.iter().map(|(source, count)| format!("{source} {count}")).collect();
+            self.status(r.buffer, LineKind::Status, format!("Emotes reloaded: {}", counts.join(" · ")));
+        }
+        if !r.failed.is_empty() {
+            let failed: Vec<String> = r.failed.iter().map(Job::describe).collect();
+            let text = format!("Could not load these emotes: {}. Trying again shortly.", failed.join(", "));
+            self.status(r.buffer, LineKind::Error, text);
+        }
+    }
+
+    /// Starts fetching these lists, and returns in how many requests.
+    fn fetch_emote_jobs(&mut self, net: NetworkId, jobs: Vec<Job>, reload: bool) -> usize {
+        if jobs.is_empty() {
+            return 0;
         }
         let token = self.api_token(net).map(|(t, _)| t);
         let now = self.now;
-        let Some(n) = self.networks.get_mut(&net) else { return };
+        let Some(n) = self.networks.get_mut(&net) else { return 0 };
         if n.emotes.refresh_at == 0 {
             n.emotes.refresh_at = now + EMOTE_REFRESH_MS;
         }
         let connection = n.emotes.connection;
         // The user's Twitch emotes take many requests: fetched apart, so the rest need not wait.
         let (slow, fast): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|j| *j == Job::TwitchUser);
+        let mut requests = 0;
         for jobs in [slow, fast].into_iter().filter(|j| !j.is_empty()) {
-            let req = EmoteRequest { network: net, connection, token: token.clone(), jobs };
+            let req = EmoteRequest { network: net, connection, token: token.clone(), reload, jobs };
             self.effects.push(Effect::FetchEmotes(req));
+            requests += 1;
         }
+        requests
     }
 
     /// Runs failed emote jobs again when it is time, and all of them when they are due for a
@@ -3088,7 +3151,7 @@ impl App {
         for job in &dropped {
             n.emotes.started.remove(job);
         }
-        self.fetch_emote_jobs(net, run);
+        self.fetch_emote_jobs(net, run, false);
     }
 
     /// Loads the badge lists a Twitch network needs that are not loaded or loading yet: the
@@ -3170,8 +3233,24 @@ impl App {
         let Some(n) = self.networks.get_mut(&r.network).filter(|n| n.emotes.connection == r.connection) else {
             return;
         };
+        let mut reload = n.emotes.reload.take_if(|_| r.reload);
+        if let Some(reload) = &mut reload {
+            reload.pending = reload.pending.saturating_sub(1);
+            reload.failed.extend(r.failed.iter().cloned());
+            for (key, list) in &r.sets {
+                let source = key.source_name();
+                match reload.loaded.iter_mut().find(|(s, _)| *s == source) {
+                    Some((_, count)) => *count += list.len(),
+                    None => reload.loaded.push((source, list.len())),
+                }
+            }
+        }
+        if r.done.contains(&Job::TwitchUser) {
+            // The whole list came: sets missing from it are gone (a subscription that ended).
+            n.emotes.sets.retain(|key, _| !matches!(key, SetKey::Twitch { .. }));
+        }
         for (key, list) in r.sets {
-            // Twitch's sets are filled from several lists (the user's, a channel's follower emotes).
+            // The user's Twitch list may have broken off: what came is added to what was there.
             let replaces = !matches!(key, SetKey::Twitch { .. });
             let set = &mut n.emotes.sets.entry(key).or_default().emotes;
             if replaces {
@@ -3189,7 +3268,11 @@ impl App {
                 n.emotes.retry_at = now + wait.min(EMOTE_RETRY_MAX_MS);
                 n.emotes.failed_rounds += 1;
             }
-            n.emotes.failed.extend(r.failed);
+            for job in r.failed {
+                if !n.emotes.failed.contains(&job) {
+                    n.emotes.failed.push(job);
+                }
+            }
         } else if n.emotes.failed.is_empty() {
             n.emotes.failed_rounds = 0;
         }
@@ -3203,6 +3286,15 @@ impl App {
                 "Emote completion offers Twitch's global emotes only: sign in with Twitch again (network \
                  settings or /twitch login) to allow access to your follower and subscriber emotes.",
             );
+        }
+        match reload {
+            Some(reload) if reload.pending == 0 => self.report_emote_reload(reload),
+            Some(reload) => {
+                if let Some(n) = self.networks.get_mut(&r.network) {
+                    n.emotes.reload = Some(reload);
+                }
+            }
+            None => {}
         }
     }
 
@@ -3236,13 +3328,18 @@ impl App {
         let mut twitch: Vec<_> = sets
             .iter()
             .filter_map(|(k, s)| match k {
-                SetKey::Twitch { owner, emote_type } => Some((Some(owner.as_str()) == room, owner, emote_type, s)),
+                SetKey::Twitch { owner, emote_type } => {
+                    Some((Some(owner.as_str()) == room, owner.as_str(), emote_type.as_str(), s))
+                }
+                SetKey::TwitchFollower { room: owner } => {
+                    Some((Some(owner.as_str()) == room, owner.as_str(), "follower", s))
+                }
                 _ => None,
             })
             .collect();
         // The channel's own first.
         twitch.sort_by(|a, b| (!a.0, a.1, a.2).cmp(&(!b.0, b.1, b.2)));
-        out.extend(twitch.into_iter().map(|(own, _, t, s)| (EmoteSource::Twitch(t.clone()), own, s)));
+        out.extend(twitch.into_iter().map(|(own, _, t, s)| (EmoteSource::Twitch(t.to_owned()), own, s)));
         for provider in Provider::ALL.into_iter().filter(|&p| n.cfg.emote_provider(p)) {
             out.extend(sets.get(&SetKey::Personal { provider }).map(|s| (EmoteSource::Personal(provider), false, s)));
         }

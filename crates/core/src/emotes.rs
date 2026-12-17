@@ -201,16 +201,42 @@ pub enum Job {
     ProviderPersonal { provider: Provider, user_id: String },
 }
 
+impl Job {
+    /// What the job loads, for messages ("7TV channel").
+    pub fn describe(&self) -> String {
+        match self {
+            Job::TwitchUser => "Twitch".to_owned(),
+            Job::TwitchFollower { .. } => "Twitch follower".to_owned(),
+            Job::Provider { provider, room_id: None } => format!("{} global", provider.short_name()),
+            Job::Provider { provider, room_id: Some(_) } => format!("{} channel", provider.short_name()),
+            Job::ProviderPersonal { provider, .. } => format!("{} personal", provider.short_name()),
+        }
+    }
+}
+
 /// Where a fetched set is kept. Channels are identified by their Twitch user id (`room-id`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SetKey {
     /// Twitch emotes the user may use, by the channel they belong to ("0": global ones) and
     /// their `emote_type`.
     Twitch { owner: String, emote_type: String },
+    /// A channel's follower emotes, for who follows it. Apart from [`SetKey::Twitch`], which has
+    /// those of subscribed channels, so each can be replaced without losing the other's.
+    TwitchFollower { room: String },
     /// A provider's global set (`room` = None) or a channel's.
     Provider { provider: Provider, room: Option<String> },
     /// What the user has for themselves with a provider.
     Personal { provider: Provider },
+}
+
+impl SetKey {
+    /// Who the emotes come from ("Twitch", "7TV" …).
+    pub fn source_name(&self) -> &'static str {
+        match self {
+            SetKey::Twitch { .. } | SetKey::TwitchFollower { .. } => "Twitch",
+            SetKey::Provider { provider, .. } | SetKey::Personal { provider } => provider.short_name(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -220,6 +246,8 @@ pub struct EmoteRequest {
     pub connection: u64,
     /// For the Twitch jobs.
     pub token: Option<String>,
+    /// Part of a reload the user asked for, whose outcome is reported.
+    pub reload: bool,
     pub jobs: Vec<Job>,
 }
 
@@ -227,10 +255,15 @@ pub struct EmoteRequest {
 pub struct EmoteResult {
     pub network: NetworkId,
     pub connection: u64,
-    /// Emotes for the sets: a provider's replace its set, Twitch's are added to theirs.
+    /// From [`EmoteRequest::reload`].
+    pub reload: bool,
+    /// Emotes for the sets. They replace what the set had, except that those of a
+    /// [`Job::TwitchUser`] that failed halfway are added.
     pub sets: Vec<(SetKey, NamedUrls)>,
     /// The token lacks the `user:read:emotes` permission: only Twitch's global emotes came.
     pub twitch_limited: bool,
+    /// Jobs that got their whole list.
+    pub done: Vec<Job>,
     /// Jobs that failed, to try again. What they got before failing is in `sets`.
     pub failed: Vec<Job>,
     /// Twitch rejected the token (HTTP 401): it needs refreshing.
@@ -242,23 +275,30 @@ pub fn fetch(req: EmoteRequest) -> EmoteResult {
     let mut out = EmoteResult {
         network: req.network,
         connection: req.connection,
+        reload: req.reload,
         sets: Vec::new(),
         twitch_limited: false,
+        done: Vec::new(),
         failed: Vec::new(),
         unauthorized: false,
     };
     for job in req.jobs {
         let result = match &job {
-            Job::TwitchUser | Job::TwitchFollower { .. } => {
+            Job::TwitchUser => {
                 let Some(token) = &req.token else { continue };
-                let follower_of = match &job {
-                    Job::TwitchFollower { room_id } => Some(room_id.as_str()),
-                    _ => None,
-                };
                 let mut list = Vec::new();
-                let result = crate::helix::user_emotes(token, follower_of, &mut list);
+                let result = crate::helix::user_emotes(token, None, &mut list);
                 out.sets.extend(twitch_sets(list));
                 result.map(|limited| out.twitch_limited |= limited)
+            }
+            Job::TwitchFollower { room_id } => {
+                let Some(token) = &req.token else { continue };
+                let mut list = Vec::new();
+                crate::helix::user_emotes(token, Some(room_id), &mut list).map(|limited| {
+                    out.twitch_limited |= limited;
+                    let list = list.into_iter().map(|e| (e.name.clone(), e.url())).collect();
+                    out.sets.push((SetKey::TwitchFollower { room: room_id.clone() }, list));
+                })
             }
             Job::Provider { provider, room_id } => provider.fetch(room_id.as_deref()).map(|list| {
                 out.sets.push((SetKey::Provider { provider: *provider, room: room_id.clone() }, list));
@@ -267,10 +307,13 @@ pub fn fetch(req: EmoteRequest) -> EmoteResult {
                 out.sets.push((SetKey::Personal { provider: *provider }, list));
             }),
         };
-        if let Err(e) = result {
-            tracing::warn!("emotes ({job:?}): {e}");
-            out.unauthorized |= e == crate::helix::UNAUTHORIZED;
-            out.failed.push(job);
+        match result {
+            Ok(()) => out.done.push(job),
+            Err(e) => {
+                tracing::warn!("emotes ({job:?}): {e}");
+                out.unauthorized |= e == crate::helix::UNAUTHORIZED;
+                out.failed.push(job);
+            }
         }
     }
     out

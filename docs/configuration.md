@@ -86,7 +86,8 @@ asks for permission to read your emotes; sign-ins from before this was added nee
 more); without it only Twitch's global emotes are offered, if any API token is available. Emotes
 are loaded when connecting and joining, lists that fail to load are tried again after a few
 seconds, and everything is loaded again every hour, so emotes from a new subscription or follow
-are offered within the hour, or right after reconnecting.
+are offered within the hour, or right away with `/reloademotes`: it loads the current channel's
+emotes and the global and personal ones again and reports how many came from each source.
 
 **ZNC:** `/znc <command>` talks to `*status`; `/znc import` offers to add your other ZNC networks.
 

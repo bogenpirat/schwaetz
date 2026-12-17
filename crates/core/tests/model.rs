@@ -1070,8 +1070,10 @@ fn emote_result(
     schwaetz_core::emotes::EmoteResult {
         network: h.net,
         connection,
+        reload: false,
         sets,
         twitch_limited: false,
+        done: Vec::new(),
         failed: Vec::new(),
         unauthorized: false,
     }
@@ -1177,6 +1179,127 @@ fn emote_lists_are_fetched_again_every_hour() {
     h.app.on_emote_result(emote_result(&h, connection, vec![(key, &["New"])]));
     assert!(h.app.emote_completions(c, "Old", 5).is_empty());
     assert_eq!(h.app.emote_completions(c, "New", 5).len(), 1);
+}
+
+#[test]
+fn reloademotes_fetches_the_channels_lists_again_and_reports() {
+    use schwaetz_core::emote_providers::Provider;
+    use schwaetz_core::emotes::{Job, SetKey};
+    let mut h = Harness::new(NetworkKind::Twitch, &[]);
+    h.app.set_twitch_api_token(h.net, Some("tok".into()));
+    h.connect();
+    h.lines(&[
+        ":tmi.twitch.tv 001 me :hi",
+        ":tmi.twitch.tv 376 me :>",
+        "@display-name=Me;user-id=15 :tmi.twitch.tv GLOBALUSERSTATE",
+        ":me!me@me.tmi.twitch.tv JOIN #xqc",
+        "@room-id=1 :tmi.twitch.tv ROOMSTATE #xqc",
+        ":me!me@me.tmi.twitch.tv JOIN #other",
+        "@room-id=2 :tmi.twitch.tv ROOMSTATE #other",
+    ]);
+    let c = h.buffer("#xqc");
+    let connection = emote_requests(&mut h)[0].connection;
+    let last = |h: &Harness| h.app.buffer(c).unwrap().lines.iter().last().unwrap().text.to_string();
+    let offered = |h: &Harness, name: &str| !h.app.emote_completions(c, name, 5).is_empty();
+    let sub = |owner: &str| SetKey::Twitch { owner: owner.into(), emote_type: "subscriptions".into() };
+    let follower = SetKey::TwitchFollower { room: "1".into() };
+    let seven = SetKey::Provider { provider: Provider::SevenTv, room: Some("1".into()) };
+    let before = vec![(sub("9"), &["subOld"][..]), (follower.clone(), &["followed"]), (seven.clone(), &["sevenOld"])];
+    h.app.on_emote_result(emote_result(&h, connection, before));
+
+    // Everything for this channel, and nothing of the others.
+    h.app.input(c, "/reloademotes");
+    assert_eq!(last(&h), "Reloading the emotes for #xqc…");
+    let reqs = emote_requests(&mut h);
+    assert!(reqs.len() == 2 && reqs.iter().all(|r| r.reload));
+    assert_eq!(reqs[0].jobs, [Job::TwitchUser]);
+    let mut want = vec![Job::TwitchFollower { room_id: "1".into() }];
+    for provider in Provider::ALL {
+        want.push(Job::Provider { provider, room_id: None });
+        want.push(Job::Provider { provider, room_id: Some("1".into()) });
+        if provider.has_personal_emotes() {
+            want.push(Job::ProviderPersonal { provider, user_id: "15".into() });
+        }
+    }
+    assert_eq!(reqs[1].jobs, want);
+
+    // Only one at a time.
+    h.app.input(c, "/reloademotes");
+    assert_eq!(last(&h), "The emotes are already being reloaded.");
+    assert!(emote_jobs(&mut h).is_empty());
+
+    // Reported once all is in; an ordinary fetch finishing meanwhile doesn't count.
+    let mut r = emote_result(&h, connection, vec![(seven.clone(), &["sevenNew", "sevenToo"])]);
+    r.reload = true;
+    r.failed = vec![Job::Provider { provider: Provider::Bttv, room_id: Some("1".into()) }];
+    h.app.on_emote_result(r);
+    h.app.on_emote_result(emote_result(&h, connection, vec![]));
+    assert_eq!(last(&h), "The emotes are already being reloaded.");
+    assert!(offered(&h, "sevenNew") && !offered(&h, "sevenOld"));
+    let mut r = emote_result(&h, connection, vec![(sub("8"), &["subNew"])]);
+    r.reload = true;
+    r.done = vec![Job::TwitchUser];
+    h.app.on_emote_result(r);
+    assert!(offered(&h, "subNew") && !offered(&h, "subOld"), "the ended subscription's emotes are gone");
+    assert!(offered(&h, "followed"), "follower emotes come from another list");
+    let lines: Vec<String> = h.app.buffer(c).unwrap().lines.iter().map(|l| l.text.to_string()).collect();
+    assert_eq!(
+        lines[lines.len() - 2..],
+        ["Emotes reloaded: Twitch 1 · 7TV 2", "Could not load these emotes: BTTV channel. Trying again shortly."]
+    );
+    h.now += 5_000;
+    h.app.tick(h.now);
+    let retried = emote_requests(&mut h);
+    assert!(retried.len() == 1 && !retried[0].reload, "failed lists are fetched again like any other");
+
+    // A Twitch list that breaks off removes nothing.
+    h.app.input(c, "/reloademotes");
+    assert_eq!(emote_requests(&mut h).len(), 2, "possible again");
+    let mut r = emote_result(&h, connection, vec![(sub("7"), &["subPart"])]);
+    r.reload = true;
+    r.failed = vec![Job::TwitchUser];
+    h.app.on_emote_result(r);
+    assert!(offered(&h, "subPart") && offered(&h, "subNew"));
+
+    // A disconnect ends a reload under way.
+    h.app.on_net_event(NetEvent::Disconnected { id: h.net, reason: "gone".into(), retry_in: None }, h.now);
+    h.app.input(c, "/reloademotes");
+    assert_eq!(last(&h), "Not connected.");
+    h.connect();
+    h.lines(&[":tmi.twitch.tv 001 me :hi", ":tmi.twitch.tv 376 me :>"]);
+    h.app.take_effects();
+    let server = h.app.network(h.net).unwrap().server_buffer;
+    h.app.input(server, "/reloademotes");
+    let jobs = emote_jobs(&mut h).concat();
+    assert!(
+        jobs.contains(&Job::TwitchUser) && jobs.contains(&Job::Provider { provider: Provider::Ffz, room_id: None })
+    );
+    assert!(jobs.iter().all(|j| !matches!(j, Job::TwitchFollower { .. } | Job::Provider { room_id: Some(_), .. })));
+}
+
+#[test]
+fn reloademotes_says_why_it_cannot() {
+    use schwaetz_core::emote_providers::Provider;
+    let last = |h: &Harness, b| h.app.buffer(b).unwrap().lines.iter().last().unwrap().text.to_string();
+    let mut irc = Harness::new(NetworkKind::Irc, &[]);
+    irc.register();
+    let server = irc.app.network(irc.net).unwrap().server_buffer;
+    irc.app.input(server, "/reloademotes");
+    assert_eq!(last(&irc, server), "/reloademotes works on Twitch networks.");
+
+    let mut h = Harness::new(NetworkKind::Twitch, &[]);
+    let mut cfg = h.app.networks[&h.net].cfg.clone();
+    let name = cfg.name.clone();
+    for p in Provider::ALL {
+        cfg.set_emote_provider(p, false);
+    }
+    h.app.upsert_network(Some(&name), cfg);
+    h.connect();
+    h.lines(&[":tmi.twitch.tv 001 me :hi", ":tmi.twitch.tv 376 me :>"]);
+    let server = h.app.network(h.net).unwrap().server_buffer;
+    h.app.input(server, "/reloademotes");
+    assert!(last(&h, server).starts_with("No emotes to load"), "{}", last(&h, server));
+    assert!(emote_jobs(&mut h).is_empty());
 }
 
 #[test]

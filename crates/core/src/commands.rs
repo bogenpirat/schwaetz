@@ -67,6 +67,7 @@ cmds! {
     "rawlog", "/rawlog", "Toggle a per-network buffer showing raw protocol traffic (passwords masked).";
     "reconnect", "/reconnect", "Reconnect to the current network now.";
     "reload", "/reload", "Reload scripts.";
+    "reloademotes", "/reloademotes", "Load the current Twitch channel's emotes and the global and personal ones again (Twitch, 7TV, FFZ, BTTV).";
     "say", "/say <text>", "Send text as a message (even if it starts with /).";
     "secret", "/secret <network> <sasl|pass|twitch|twitch-api> <value>", "Store a password or token in Windows Credential Manager (never in config.toml).";
     "twitch", "/twitch login|logout|cancel|status", "Sign in with Twitch for live status (on a Twitch network).";
@@ -839,6 +840,7 @@ impl App {
                 }
             }
             "reload" => self.effect(Effect::ReloadScripts),
+            "reloademotes" => self.reload_emotes(buffer),
             "buffer" | "b" | "goto" => {
                 if args.is_empty() {
                     return self.usage(buffer, "buffer");
